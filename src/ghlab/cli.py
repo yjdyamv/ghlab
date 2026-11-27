@@ -1750,6 +1750,105 @@ def _install_mcp(args, cfg: dict[str, Any]) -> int:
     return 0
 
 
+def _skill_dest() -> Path:
+    """Where the agent client looks for skills on this machine."""
+    return Path.home() / ".agents" / "skills" / "ghlab" / "SKILL.md"
+
+
+def _install_skill(args) -> int:
+    """Copy the packaged SKILL.md into the agent clients' skill directory.
+
+    Pure local, zero network: the whole point of ghlab is that an agent picks it up
+    without a fetch step.  --dry-run prints what would be written.
+    """
+    from importlib import resources
+
+    source = resources.files("ghlab") / "data" / "SKILL.md"
+    if not source.is_file():
+        print("ghlab: packaged SKILL.md is missing; reinstall the package", file=sys.stderr)
+        return 2
+    text = source.read_text(encoding="utf-8")
+    dest = _skill_dest()
+    if args.dry_run:
+        print(f"would write {dest} ({len(text)} bytes, from packaged SKILL.md)")
+        return 0
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    existed = dest.is_file() and dest.read_text(encoding="utf-8") == text
+    dest.write_text(text, encoding="utf-8", newline="\n")
+    if existed:
+        print(f"skill already current: {dest}")
+    else:
+        print(f"wrote {dest} ({len(text)} bytes)")
+    print("restart the agent client (or reload skills) to pick it up")
+    return 0
+
+
+def _wheelhouse(install: Path | None) -> Path | None:
+    """The PyGhidra wheel directory that ships inside a Ghidra install tree."""
+    if not install:
+        return None
+    dist = install / "Ghidra" / "Features" / "PyGhidra" / "pypkg" / "dist"
+    return dist if dist.is_dir() else None
+
+
+def _install_wheels(args) -> int:
+    """Install jpype/pyghidra from the Ghidra bundle's own wheels, never touching PyPI.
+
+    This is the offline path: a fresh venv + a Ghidra install is all a new machine needs.
+    """
+    cfg = load_config()
+    install = Path(args.ghidra).expanduser() if args.ghidra else None
+    if install is None:
+        ghidra = cfg.get("ghidra") or os.environ.get("GHIDRA_INSTALL_DIR")
+        install = Path(ghidra).expanduser() if ghidra else None
+    dist = _wheelhouse(install)
+    if dist is None:
+        print(
+            "ghlab: no bundled PyGhidra wheel directory found; pass --ghidra <install> "
+            "(expects Ghidra/Features/PyGhidra/pypkg/dist)",
+            file=sys.stderr,
+        )
+        return 2
+    wheels = sorted(p.name for p in dist.glob("*.whl"))
+    tag = f"cp{sys.version_info.major}{sys.version_info.minor}"
+    if not any(tag in w or w.endswith("-any.whl") for w in wheels):
+        print(
+            f"ghlab: the bundle has no wheel for {tag}; use a matching interpreter or PyPI",
+            file=sys.stderr,
+        )
+        return 2
+    python = cfg.get("python") or os.environ.get("GHLAB_PYTHON") or sys.executable
+    packages = ["jpype1", "pyghidra", "setuptools", "wheel"]
+    uv = shutil.which("uv")
+    if uv:
+        cmd = [uv, "pip", "install", "--python", python, "--no-index", "--find-links", str(dist)]
+    else:
+        cmd = [python, "-m", "pip", "install", "--no-index", "--find-links", str(dist)]
+    cmd += packages
+    printable = " ".join(str(c) for c in cmd)
+    if args.dry_run:
+        print(f"would run: {printable}")
+        print(f"  python: {python}\n  wheels: {len(wheels)} in {dist}")
+        return 0
+    print(f"installing from {dist} ({len(wheels)} wheel(s), no network)")
+    print(f"  {' '.join(str(c) for c in cmd)}")
+    try:
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace"
+        )
+    except (OSError, subprocess.SubprocessError) as ex:
+        print(f"ghlab: could not run the installer: {ex}", file=sys.stderr)
+        return 2
+    if proc.returncode != 0:
+        tail = ((proc.stdout or "") + (proc.stderr or "")).strip().splitlines()[-12:]
+        print("ghlab: wheel install failed:", file=sys.stderr)
+        for line in tail:
+            print("  " + line, file=sys.stderr)
+        return 1
+    print(f"ok: jpype1 + pyghidra installed into {python}; run `ghlab doctor` to confirm")
+    return 0
+
+
 def cmd_setup(args) -> int:
     """Write ~/.ghlab/config.json so no environment variables are needed.
 
@@ -1758,6 +1857,10 @@ def cmd_setup(args) -> int:
     """
     if args.install_mcp:
         return _install_mcp(args, load_config())
+    if args.install_skill:
+        return _install_skill(args)
+    if args.wheels:
+        return _install_wheels(args)
     cfg = load_config()
     changed = False
     if args.ghidra:
@@ -2797,6 +2900,16 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["all", *sorted(_MCP_CLIENTS)],
         metavar="CLIENT",
         help="write the MCP entry into the config files of installed clients (default: all found)",
+    )
+    p.add_argument(
+        "--install-skill",
+        action="store_true",
+        help="copy the packaged SKILL.md into ~/.agents/skills/ghlab/ (offline, no client needed)",
+    )
+    p.add_argument(
+        "--wheels",
+        action="store_true",
+        help="install jpype1/pyghidra from the Ghidra bundle's own wheels (--no-index, no network)",
     )
     p.set_defaults(func=cmd_setup)
 

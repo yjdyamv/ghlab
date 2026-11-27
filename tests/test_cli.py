@@ -150,6 +150,77 @@ class SetupConfigTest(unittest.TestCase):
         self.assertIn("versions", names)
 
 
+class SetupExtrasTest(unittest.TestCase):
+    """The offline/distribution half of setup: --install-skill and --wheels."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="ghlab-extra-")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.home = os.path.join(self.tmp, "home")
+        os.makedirs(self.home)
+        self.env = mock.patch.dict(
+            os.environ, {"GHLAB_CONFIG": os.path.join(self.tmp, "config.json"), "HOME": self.home}
+        )
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.addCleanup(mock.patch.stopall)
+        mock.patch.object(pathlib.Path, "home", return_value=pathlib.Path(self.home)).start()
+
+    def run_cli(self, *argv):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            code = cli.main(list(argv))
+        return code, buf.getvalue()
+
+    def test_install_skill_writes_the_packaged_file_and_is_idempotent(self):
+        code, out = self.run_cli("setup", "--install-skill")
+        self.assertEqual(code, 0)
+        dest = pathlib.Path(self.home, ".agents", "skills", "ghlab", "SKILL.md")
+        self.assertTrue(dest.is_file())
+        text = dest.read_text(encoding="utf-8")
+        self.assertIn("name: ghlab", text)
+        # LF only: the source template uses LF and a CRLF rewrite would churn git.
+        self.assertNotIn("\r", text)
+        code, out = self.run_cli("setup", "--install-skill")
+        self.assertEqual(code, 0)
+        self.assertIn("already current", out)
+
+    def test_install_skill_dry_run_writes_nothing(self):
+        code, out = self.run_cli("setup", "--install-skill", "--dry-run")
+        self.assertEqual(code, 0)
+        self.assertIn("would write", out)
+        dest = pathlib.Path(self.home, ".agents", "skills", "ghlab", "SKILL.md")
+        self.assertFalse(dest.exists())
+
+    def _ghidra_with_wheels(self, tag="cp312", any_wheel=True):
+        dist = pathlib.Path(self.tmp, "ghidra", "Ghidra", "Features", "PyGhidra", "pypkg", "dist")
+        dist.mkdir(parents=True)
+        (dist / f"jpype1-1.5.2-{tag}-{tag}-win_amd64.whl").write_text("x", encoding="utf-8")
+        if any_wheel:
+            (dist / "pyghidra-3.2.0-py3-none-any.whl").write_text("x", encoding="utf-8")
+        return pathlib.Path(self.tmp, "ghidra")
+
+    def test_wheels_dry_run_names_the_offline_installer(self):
+        ghidra = self._ghidra_with_wheels()
+        code, out = self.run_cli("setup", "--wheels", "--ghidra", str(ghidra), "--dry-run")
+        self.assertEqual(code, 0)
+        self.assertIn("--no-index", out)
+        self.assertIn("--find-links", out)
+        self.assertIn("jpype1", out)
+        self.assertIn("pyghidra", out)
+
+    def test_wheels_without_a_bundle_explains_itself(self):
+        code, out = self.run_cli("setup", "--wheels", "--ghidra", self.tmp, "--dry-run")
+        self.assertEqual(code, 2)
+        self.assertIn("no bundled PyGhidra wheel directory", out)
+
+    def test_wheels_reports_a_missing_interpreter_tag(self):
+        ghidra = self._ghidra_with_wheels(tag="cp33", any_wheel=False)  # no usable wheel at all
+        code, out = self.run_cli("setup", "--wheels", "--ghidra", str(ghidra), "--dry-run")
+        self.assertEqual(code, 2)
+        self.assertIn("no wheel for cp", out)
+
+
 if __name__ == "__main__":
     unittest.main()
 

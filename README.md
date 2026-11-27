@@ -38,6 +38,9 @@ uv pip install --python ~/re/.venv/Scripts/python.exe --no-index \
 # 2. 安装本项目（editable）
 uv pip install --python ~/re/.venv/Scripts/python.exe --no-build-isolation -e .
 
+# 2b. 让 agent 认识 ghlab：把内置 SKILL.md 放进 ~/.agents/skills/ghlab/（纯本地）
+ghlab setup --install-skill
+
 # 3. 记住这台机器的 Ghidra 与项目位置（写 ~/.ghlab/config.json，之后不必再设环境变量）
 ghlab setup --ghidra "$GHD" --project-dir ~/re/proj --project-name ghlab --port 8765
 
@@ -78,6 +81,45 @@ Linux/macOS 同理，把 `Scripts/python.exe` 换成 `bin/python`，`export GHID
 关于“残留 python”：venv 的 `python.exe` 是个 launcher，它会再 exec 一个真解释器当子进程，**占端口和项目锁的是那个子进程**，而 pidfile 记的是 launcher。所以 `ghlab stop` 现在杀整棵进程树（Windows `taskkill /F /T`，POSIX 杀 pid 及其后代），并且优先用 daemon 自己上报的 pid；`ghlab stop --all` 连 pidfile 丢了、终端被关掉的孤儿一起收。`ghlab doctor` 的 `stray processes` 一行会列出“跑着但不在任何 pidfile 里”的进程。用 `--project-dir` 起在配置之外的项目不会被当成孤儿：`stop --all` 会从进程命令行里读出它的 `--project-dir`，按那个目录的 `.ghlab.pid` 给它起名字（`daemon verify`），只有真的没有归属的才标 `(stray)`。
 
 已知未覆盖：`ghlab stop --all` 依赖系统自带的进程列表（Windows 走 PowerShell 的 CIM 查询，POSIX 走 `ps`）；两个都拿不到时只能靠 pidfile 与端口探测。
+
+## 离线分发（拷到没有网络的机器）
+
+整套东西**不依赖 PyPI**：Ghidra 安装目录里自带对应版本的 `jpype1`/`pyghidra` wheel（`Ghidra/Features/PyGhidra/pypkg/dist`），ghlab 本身纯 stdlib。所以“分发”就是把这堆文件和一份 SKILL.md 搬过去。
+
+**新机器（有网没网都行）上，一条命令补齐依赖 + 装 skill：**
+
+```bash
+# 从 Ghidra 自带 wheel 装 jpype/pyghidra（--no-index，全程不联网）；python 取 setup 里记录的那个
+ghlab setup --wheels --ghidra "$GHD"     # 或直接读 ~/.ghlab/config.json 里已记的 ghidra
+
+# 把内置的 SKILL.md 拷到 agent 客户端能找到的地方（~/.agents/skills/ghlab/SKILL.md），纯本地
+ghlab setup --install-skill              # --dry-run 只看会写什么
+```
+
+**打包（在一台有源码 + Ghidra 的机器上，打成可拷贝的目录）：**
+
+```bash
+python scripts/make-bundle.py --ghidra "$GHD" --out dist      # 生成 dist/ghlab-bundle/
+python scripts/make-bundle.py --ghidra "$GHD" --dry-run        # 先看清单，不落盘
+```
+
+生成的 `dist/ghlab-bundle/` 里有：
+
+```
+wheelhouse/   ghlab 自己的 wheel + 该平台能用的 jpype1/pyghidra/setuptools/wheel
+install.ps1   Windows 一键：pip install --no-index + setup --install-skill
+install.sh    POSIX 一键（同上）
+README.txt    手装步骤
+```
+
+拷到离线机器后 `powershell -File install.ps1`（或 `sh install.sh`）即可，再 `ghlab setup --ghidra <其 Ghidra 目录> --project-dir <目录> --project-name <名> --port 8765 && ghlab start && ghlab doctor`。
+
+注意：**bundle 不含 Ghidra 本体**（~880 MB），目标机需自备同大版本的 Ghidra 12.x，并用 `--ghidra` / `GHLAB_GHIDRA` 指过去。`make-bundle` 会按运行它的解释器打平台（`cp312` 等），跨平台请在目标平台或对应 Python 上打包。
+
+### 为什么没有 Docker、也不推 uvx/PyPI
+
+- **Docker 不做**：要把 880 MB 的 Ghidra + JDK 塞进镜像；Ghidra 项目必须挂卷才好用，否则“daemon 在容器、GUI 在宿主”直接断裂（而这正是核心用法）；国内拉 `ghcr.io`/`docker.io` 基本不可用。
+- **uvx/PyPI 不做主路径**：`pyghidra`/`jpype` 从 PyPI 拉是一回事，Ghidra 本体仍得单独下载（国内慢/常断）；而 Ghidra 自带 wheel 才是天然离线源，走 PyPI 反而丢掉“零联网”这个最大优点。PyPI 只对“已装 Ghidra、网络也通”的人是便利，非主推。
 
 ## 用法
 
