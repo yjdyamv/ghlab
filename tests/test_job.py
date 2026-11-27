@@ -378,3 +378,50 @@ class StaleCancelTest(JobTestBase):
         self.spec_testy()
         session.dispatch("testy", {"binary": "x"})
         self.assertFalse(self.monitor.cancelled)
+
+
+class CancelRequestTest(JobTestBase):
+    """`cancel rid=` stops one in-flight *call*, which job ids cannot reach.
+
+    A synchronous decompile of a big function used to be uncancellable: `cancel`
+    only knew job ids, and the MCP client could only give up waiting (leaving the
+    daemon busy).  The rid is what makes notifications/cancelled implementable.
+    """
+
+    def test_a_matching_rid_flips_the_monitor(self):
+        with mock.patch.dict(
+            session._INFLIGHT,
+            {"cmd": "decompile", "started": time.monotonic(), "since": "now", "rid": "r7"},
+        ):
+            out = session.cmd_cancel({"rid": "r7"})
+        self.assertEqual(out["cancel_requested"], ["r7"])
+        self.assertTrue(self.monitor.cancelled)
+        self.assertIn("between Ghidra steps", out["note"])
+
+    def test_a_stale_rid_must_not_flag_the_monitor(self):
+        # the bug this guards: flipping the global monitor for a request that is not
+        # running leaves every later decompile returning "decompiler said: "
+        with (
+            mock.patch.dict(
+                session._INFLIGHT,
+                {"cmd": "decompile", "started": time.monotonic(), "since": "now", "rid": "r7"},
+            ),
+            self.assertRaises(KeyError) as ctx,
+        ):
+            session.cmd_cancel({"rid": "r1"})
+        self.assertIn("r1", str(ctx.exception))
+        self.assertIn("decompile", str(ctx.exception))
+        self.assertFalse(self.monitor.cancelled)
+
+    def test_an_idle_daemon_says_nothing_is_running(self):
+        with (
+            mock.patch.dict(
+                session._INFLIGHT, {"cmd": None, "started": 0.0, "since": None, "rid": None}
+            ),
+            self.assertRaises(KeyError) as ctx,
+        ):
+            session.cmd_cancel({"rid": "r9"})
+        self.assertIn("nothing is running", str(ctx.exception))
+
+    def test_job_cancel_still_works_without_a_rid(self):
+        self.assertEqual(session.cmd_cancel({"all": True})["cancel_requested"], [])

@@ -104,8 +104,12 @@ _SPECS = [
             "timeout",
             "refresh",
             "sig",
+            "line_from",
+            "line_to",
+            "context",
         ),
-        "decompile one/many functions (sig: signatures only, no decompiler)",
+        "decompile one/many functions (sig: signatures only, no decompiler; "
+        "line_from/line_to cut one long function, context adds lines around grep hits)",
     ),
     Spec(
         "imports",
@@ -158,8 +162,14 @@ _SPECS = [
     Spec(
         "struct",
         ("binary", "target"),
-        ("base", "offset", "name", "types", "pointer", "create", "limit"),
+        ("base", "offset", "name", "types", "fields", "pointer", "create", "limit"),
         "infer a C struct from one function's field accesses (create=yes installs the type)",
+    ),
+    Spec(
+        "structs",
+        ("binary",),
+        ("query", "limit"),
+        "read back the structs actually installed in the program (inverse of struct --create)",
     ),
     Spec(
         "scan",
@@ -188,6 +198,12 @@ _SPECS = [
     Spec("bytes", ("binary", "addr"), ("size",), "raw memory bytes as hex+ascii"),
     Spec("disasm", ("binary",), ("target", "addr", "count"), "instructions as the listing renders them"),
     Spec("rename", ("binary", "target", "new"), summary="rename a function"),
+    Spec(
+        "set_var",
+        ("binary", "target", "old", "new"),
+        ("timeout",),
+        "rename a decompiler local/parameter inside one function",
+    ),
     Spec("comment", ("binary", "target", "text"), ("type",), "set a listing/decompiler comment"),
     Spec(
         "graph",
@@ -206,6 +222,12 @@ _SPECS = [
         ("binary",),
         ("refresh",),
         "build or reuse the persistent per-function fact index",
+    ),
+    Spec(
+        "search",
+        ("regex",),
+        ("binary", "limit", "refresh", "context"),
+        "grep the decompiled source of a whole program (built and cached once)",
     ),
     Spec(
         "find",
@@ -315,8 +337,9 @@ _SPECS = [
     Spec(
         "cancel",
         (),
-        ("id", "all"),
-        "ask the running/queued job to stop (Ghidra checks its monitor between steps)",
+        ("id", "all", "rid"),
+        "stop a running/queued job (id/all) or one in-flight request (rid); "
+        "Ghidra checks its monitor between steps",
     ),
     Spec(
         "audit",
@@ -383,24 +406,28 @@ def validate(request: dict[str, Any]) -> tuple[Spec, dict[str, Any]]:
 class Ok:
     result: Any
     ms: int = 0
+    rid: str = ""
     ok: bool = field(default=True, init=False)
 
     def to_bytes(self) -> bytes:
-        return json.dumps(
-            {"ok": True, "ms": self.ms, "result": self.result}, ensure_ascii=False
-        ).encode()
+        body: dict[str, Any] = {"ok": True, "ms": self.ms, "result": self.result}
+        if self.rid:  # omitted when nobody asked, so old payloads stay byte-identical
+            body["rid"] = self.rid
+        return json.dumps(body, ensure_ascii=False).encode()
 
 
 @dataclass
 class Err:
     error: str
     trace: str = ""
+    rid: str = ""
     ok: bool = field(default=False, init=False)
 
     def to_bytes(self) -> bytes:
-        return json.dumps(
-            {"ok": False, "error": self.error, "trace": self.trace}, ensure_ascii=False
-        ).encode()
+        body: dict[str, Any] = {"ok": False, "error": self.error, "trace": self.trace}
+        if self.rid:
+            body["rid"] = self.rid
+        return json.dumps(body, ensure_ascii=False).encode()
 
 
 Handler = Callable[[dict[str, Any]], Any]

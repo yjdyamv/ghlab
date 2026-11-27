@@ -28,7 +28,13 @@ LOCK = threading.RLock()
 # Ghidra call takes LOCK, so exactly one command runs at a time and this is also
 # the answer to "why is my request queued?". Set *inside* the lock: a command
 # still waiting for LOCK is queued, not running.
-_INFLIGHT: dict[str, Any] = {"cmd": None, "started": 0.0, "since": None}
+_INFLIGHT: dict[str, Any] = {
+    "cmd": None,
+    "started": 0.0,
+    "since": None,
+    "rid": None,
+    "cancelled": False,
+}
 # Commands that must answer *while* something else runs: the status question, the
 # queue, and the interruption.  Everything else serializes on LOCK.
 _UNLOCKED: tuple[str, ...] = ("ping", "job", "cancel")
@@ -839,12 +845,50 @@ def cmd_functions(a: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _grep_code(code: str, pattern: re.Pattern[str]) -> list[dict[str, Any]]:
+def _grep_code(code: str, pattern: re.Pattern[str], context: int = 0) -> list[dict[str, Any]]:
+    """Matching lines, optionally with `context` lines on either side.
+
+    A hit on its own is often unreadable ("if (iVar3 != 0) {"): the lines under it are
+    what tell an agent whether this is the check it is hunting for.  Neighbours are
+    attached to the hit rather than emitted as separate rows, so a 20-hit sweep still
+    reads as 20 findings.
+    """
+    lines = code.splitlines()
     hits = []
-    for i, line in enumerate(code.splitlines(), 1):
-        if pattern.search(line):
-            hits.append({"line": i, "text": line.strip()[:300]})
+    for i, line in enumerate(lines, 1):
+        if not pattern.search(line):
+            continue
+        hit: dict[str, Any] = {"line": i, "text": line.strip()[:300]}
+        if context:
+            lo, hi = max(1, i - context), min(len(lines), i + context)
+            hit["near"] = [
+                {"line": n, "text": lines[n - 1].strip()[:300]} for n in range(lo, hi + 1) if n != i
+            ]
+        hits.append(hit)
     return hits
+
+
+def _slice_lines(lines: list[str], first: int, last: int, max_lines: int) -> str:
+    """`line_from`/`line_to` (1-based, inclusive) cut a long function to the part that
+    matters; `max_lines` still caps it, so a wrong range cannot flood the caller."""
+    total = len(lines)
+    start = max(1, first or 1)
+    end = total if not last else min(total, last)
+    if start > total:
+        raise ValueError(f"line_from={start} is past the end of the function ({total} lines)")
+    if end < start:
+        raise ValueError(f"line_to={end} is before line_from={start}")
+    chunk = lines[start - 1 : end]
+    cut_tail = end < total
+    if max_lines and len(chunk) > max_lines:
+        chunk = chunk[:max_lines]
+        cut_tail = True
+    text = "\n".join(chunk)
+    if start > 1:
+        text = f"/* ... {start - 1} lines above */" + "\n" + text
+    if cut_tail:
+        text += "\n" + f"/* ... {total - (start - 1 + len(chunk))} lines below */"
+    return text
 
 
 # ------------------------------------------------------- decompiler disk cache
@@ -930,6 +974,38 @@ def _cache_purge(e: dict[str, Any]) -> int:
     return removed
 
 
+def _sidecar_write(cache_path: Path, facts: dict[str, Any]) -> None:
+    """A small `.json` beside each `.c`, so a cache hit knows *which function* it is.
+
+    The key is md5+address+prototype+comments and carries none of those in its name,
+    so without this sidecar a directory of `.c` files cannot be searched back to a
+    name/address: `search` would match source it could not attribute. Kept best-effort;
+    a program cached before sidecars existed simply shows up as `unnamed` until a
+    `--refresh` rewrites it.
+    """
+    with contextlib.suppress(OSError):
+        config.atomic_write_text(
+            cache_path.with_suffix(".json"), json.dumps(facts, ensure_ascii=False)
+        )
+
+
+def _sidecar_read(cache_path: Path) -> dict[str, Any]:
+    try:
+        raw = json.loads(cache_path.with_suffix(".json").read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _cache_meta(fn) -> dict[str, Any]:
+    return {
+        "binary": "",
+        "name": str(fn.getName()),
+        "addr": str(fn.getEntryPoint()),
+        "prototype": _prototype(fn),
+    }
+
+
 def cmd_decompile(a: dict[str, Any]) -> dict[str, Any]:
     """Decompile a single target, an explicit list, or every function matching `match`.
 
@@ -944,6 +1020,9 @@ def cmd_decompile(a: dict[str, Any]) -> dict[str, Any]:
     grep = re.compile(a["grep"], re.I) if a.get("grep") else None
     include_code = bool(a.get("include_code", grep is None))
     limit = _num(a, "limit", 25)
+    line_from = int(_num(a, "line_from", 0))
+    line_to = int(_num(a, "line_to", 0))
+    context = int(_num(a, "context", 0))
 
     targets: list[Any] = []
     if a.get("targets"):
@@ -988,6 +1067,7 @@ def cmd_decompile(a: dict[str, Any]) -> dict[str, Any]:
                 code = str(res.getDecompiledFunction().getC()).replace("\r\n", "\n")
                 with contextlib.suppress(OSError):
                     _cache_write(cache_path, code)
+                    _sidecar_write(cache_path, _cache_meta(fn))
             all_lines = code.splitlines()
             item = brief(fn)
             item["cached"] = cached
@@ -996,14 +1076,20 @@ def cmd_decompile(a: dict[str, Any]) -> dict[str, Any]:
                 (ln.strip() for ln in all_lines if ln.strip().endswith(")")), ""
             )
             if grep is not None:
-                hits = _grep_code(code, grep)
+                hits = _grep_code(code, grep, context)
                 item["grep_hits"] = len(hits)
                 # `matched` already means "how many functions matched" elsewhere;
                 # a list of source lines under that name reads wrong (it cost me a
                 # broken smoke test to notice).
                 item["hits"] = hits[:20]
             if include_code:
-                if max_lines and len(all_lines) > max_lines:
+                if line_from or line_to:
+                    item["code"] = _slice_lines(all_lines, line_from, line_to, max_lines)
+                    item["slice"] = [
+                        max(1, line_from or 1),
+                        min(len(all_lines), line_to or len(all_lines)),
+                    ]
+                elif max_lines and len(all_lines) > max_lines:
                     item["code"] = "\n".join(all_lines[:max_lines]) + "\n/* ... truncated */"
                 else:
                     item["code"] = code
@@ -2800,11 +2886,41 @@ def _parse_overrides(text: str | None) -> dict[int, str]:
     return out
 
 
+def _parse_field_names(text: str | None) -> tuple[dict[int, str], dict[int, str]]:
+    """`0x18=refcount:int,0x20=next:Foo *` -> ({0x18: 'refcount', ...}, {0x18: 'int', ...}).
+
+    `types` only fixes a width; this also names the field, which is what makes an
+    inferred struct reusable instead of a wall of `field_0x18`. Splitting on the first
+    colon keeps pointer types (`Foo *`) intact; a type alone (no colon) is a width
+    override, so `fields` can do everything `types` can.
+    """
+    names: dict[int, str] = {}
+    types: dict[int, str] = {}
+    for item in str(text or "").split(","):
+        if not item.strip():
+            continue
+        if "=" not in item:
+            raise ValueError(f"bad field {item!r}; expected OFFSET=NAME:TYPE")
+        key, _, value = item.partition("=")
+        try:
+            offset = int(key.strip(), 0)
+        except ValueError:
+            raise ValueError(f"bad field {item!r}; expected OFFSET=NAME:TYPE") from None
+        ident, sep, kind = value.partition(":")
+        if not ident.strip():
+            raise ValueError(f"bad field {item!r}; the name is empty")
+        names[offset] = ident.strip()
+        if sep and kind.strip():
+            types[offset] = kind.strip()
+    return names, types
+
+
 def _infer_struct(
     rows: list[dict[str, Any]],
     name: str,
     base: str,
     overrides: dict[int, str] | None = None,
+    field_names: dict[int, str] | None = None,
 ) -> dict[str, Any]:
     """Turn one base variable's field accesses into a C struct definition.
 
@@ -2815,6 +2931,7 @@ def _infer_struct(
     describe a layout the program does not have.
     """
     overrides = overrides or {}
+    field_names = field_names or {}
     buckets: dict[int, dict[str, Any]] = {}
     for row in rows:
         if row.get("base") != base:
@@ -2848,7 +2965,7 @@ def _infer_struct(
         fields.append(
             {
                 "offset": offset,
-                "name": f"field_{offset:#x}",
+                "name": field_names.get(offset) or f"field_{offset:#x}",
                 "size": width,
                 "type": kind,
                 "loads": bucket["loads"],
@@ -2890,7 +3007,17 @@ def _install_struct(program: Any, spec: dict[str, Any]) -> str:
     from ghidra.program.model.data import DataTypeConflictHandler
 
     manager = program.getDataTypeManager()
-    struct = dtypes.StructureDataType(spec["name"], spec["size"], manager)
+    # Ghidra's StructureDataType constructor takes an int length, so a runaway
+    # inferred size (a poisoned base can reach the billions) raises a bare
+    # `OverflowError: Cannot convert value to Java int` from deep in jpype. Say what
+    # and where instead -- most often the base variable was the wrong one.
+    size = int(spec.get("size") or 0)
+    if size <= 0 or size > 0x7FFFFF:
+        raise ValueError(
+            f"refusing to install {spec['name']!r}: inferred size {size:#x} is not a real "
+            "struct (probably the wrong --base variable); pass --base or --offset to narrow it"
+        )
+    struct = dtypes.StructureDataType(spec["name"], size, manager)
     for field in spec["fields"]:
         wanted = str(field["type"])
         if wanted.replace(" ", "").endswith("*"):
@@ -2902,15 +3029,20 @@ def _install_struct(program: Any, spec: dict[str, Any]) -> str:
                 f"cannot create field {field['name']} of type {wanted!r}; "
                 f"known: {', '.join(sorted(_GHIDRA_TYPES))}, or NAME * for a pointer"
             )
-        # jpype overloads are matched on *argument order*: StructureDataType.add takes
-        # (DataType, int offset, String name, String comment), and (int, DataType, ...)
-        # matched nothing -- found on the first real `struct --create` run
-        struct.add(
-            data_type,
+        # StructureDataType.add(DataType, int, name, comment) takes an *ordinal*
+        # (append position), NOT a byte offset. Passing the field offset there put
+        # every field at the front and grew the struct one field too long -- a real
+        # `struct --create` then read back with 0x8/0x10 shifted to 0x18/0x20.
+        # insertAtOffset(int offset, DataType, int length, name, comment) is the one
+        # that honours the offset, and it pads the gaps with undefined bytes for us.
+        struct.insertAtOffset(
             int(field["offset"]),
+            data_type,
+            int(field["size"]),
             str(field["name"]),
             f"{field['loads']} load(s), {field['stores']} store(s)",
         )
+    struct.setLength(size)
     manager.addDataType(struct, DataTypeConflictHandler.REPLACE_HANDLER)
     return str(struct.getPathName())
 
@@ -2963,6 +3095,8 @@ def cmd_struct(a: dict[str, Any]) -> dict[str, Any]:
     if base not in bases:
         raise ValueError(f"{base!r} is not a base variable here; saw {', '.join(sorted(bases))}")
     overrides = _parse_overrides(a.get("types"))
+    field_names, field_types = _parse_field_names(a.get("fields"))
+    overrides.update(field_types)  # `fields` is the more specific instruction
     for offset in str(a.get("pointer") or "").replace(",", " ").split():
         overrides[int(offset, 0)] = "void *"
     want = a.get("offset")
@@ -2970,7 +3104,7 @@ def cmd_struct(a: dict[str, Any]) -> dict[str, Any]:
         only = int(str(want), 0)
         rows = [row for row in rows if row["base"] == base and int(row["offset"], 0) == only]
     name = a.get("name") or f"{fn.getName()}_{re.sub(r'W', '', base)}_t".replace("__", "_")
-    spec = _infer_struct(rows, name, base, overrides)
+    spec = _infer_struct(rows, name, base, overrides, field_names)
     out: dict[str, Any] = {
         "binary": binary,
         "function": fn.getName(),
@@ -2988,6 +3122,66 @@ def cmd_struct(a: dict[str, Any]) -> dict[str, Any]:
         # `struct --create` run got back from all three save paths
         out["saved_via"] = _save(p, "ghlab struct", e)
     return out
+
+
+def cmd_structs(a: dict[str, Any]) -> dict[str, Any]:
+    """Every struct defined in the program, read back from the data type manager.
+
+    `struct` infers one from field accesses; this is the inverse: what is actually
+    installed now, including structs imported from a PDB or created by hand. Its
+    purpose is the assertion loop -- a struct installed with `struct --create` can be
+    checked later instead of re-inferred and eyeballed.
+    """
+    e = _entry(a["binary"])
+    dtm = e["program"].getDataTypeManager()
+    pattern = re.compile(str(a["query"]), re.I) if a.get("query") else None
+    limit = _num(a, "limit", 100)
+    rows: list[dict[str, Any]] = []
+    iterator = dtm.getAllDataTypes()
+    for dt in iterator:
+        if not _is_structure(dt):
+            continue
+        name = str(dt.getName())
+        if pattern and not pattern.search(name):
+            continue
+        rows.append(_struct_shape(dt))
+        if len(rows) >= limit:
+            break
+    rows.sort(key=lambda r: (r["name"].lower(), r["size"]))
+    return {
+        "binary": a["binary"],
+        "matched": len(rows),
+        "structs": rows,
+        "elapsed_ms": 0,
+    }
+
+
+def _is_structure(dt: Any) -> bool:
+    from ghidra.program.model.data import Structure
+
+    try:
+        return isinstance(dt, Structure)
+    except Exception:  # noqa: BLE001 - jpype isinstance on some proxies
+        return str(dt.__class__.__name__).endswith("StructureDB")
+
+
+def _struct_shape(dt: Any) -> dict[str, Any]:
+    fields = []
+    for comp in dt.getComponents():
+        fields.append(
+            {
+                "offset": int(comp.getOffset()),
+                "name": str(comp.getFieldName() or ""),
+                "type": str(comp.getDataType().getName()),
+                "size": int(comp.getLength()),
+            }
+        )
+    return {
+        "name": str(dt.getName()),
+        "path": str(dt.getPathName()),
+        "size": int(dt.getLength()),
+        "fields": fields,
+    }
 
 
 def _parse_hex_pattern(text: str) -> tuple[bytes, bytes]:
@@ -3493,6 +3687,82 @@ def cmd_strings(a: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def cmd_search(a: dict[str, Any]) -> dict[str, Any]:
+    """Regex over the decompiled source of every function in a program.
+
+    `decompile --grep` needs the caller to name targets (`-m .*`) first, which then
+    decompiles the whole program in one blocking sweep; and once that call is gone the
+    answer is gone. This builds the corpus once into the same on-disk cache `decompile`
+    fills, so a follow-up decompile of any hit is a cache read, and every later search
+    is a directory grep instead of a re-decompile.
+    """
+    e = _entry(a["binary"])
+    program = e["program"]
+    fm = program.getFunctionManager()
+    pattern = re.compile(str(a["regex"]), re.I)
+    limit = _num(a, "limit", 200)
+    context = int(_num(a, "context", 0))
+    timeout = _num(a, "timeout", 60)
+    md5 = program.getExecutableMD5()
+    bucket = _cache_bucket(md5)
+    bucket.mkdir(parents=True, exist_ok=True)
+
+    built = reused = unreadable = 0
+    hits: list[dict[str, Any]] = []
+    for fn in fm.getFunctions(True):
+        if fn.isExternal() or fn.isThunk():
+            continue
+        try:
+            key = _decomp_cache_key(e, fn)
+        except Exception:  # noqa: BLE001 - cache key touches jpype
+            continue
+        cache_path = bucket / (key + ".c")
+        code = None if a.get("refresh") else _cache_read(cache_path)
+        if code is None:
+            try:
+                res = e["decomp"].decompileFunction(fn, timeout, MONITOR)
+            except Exception:  # noqa: BLE001
+                unreadable += 1
+                continue
+            if not res.decompileCompleted():
+                unreadable += 1
+                continue
+            code = str(res.getDecompiledFunction().getC()).replace("\r\n", "\n")
+            with contextlib.suppress(OSError):
+                _cache_write(cache_path, code)
+                _sidecar_write(cache_path, _cache_meta(fn))
+            built += 1
+        else:
+            reused += 1
+        found = _grep_code(code, pattern, context)
+        if found:
+            meta = _sidecar_read(cache_path)
+            hits.append(
+                {
+                    "name": meta.get("name") or str(fn.getName()),
+                    "addr": meta.get("addr") or str(fn.getEntryPoint()),
+                    "hits": len(found),
+                    "lines": [
+                        {"line": h["line"], "text": h["text"], **({"near": h["near"]} if context else {})}
+                        for h in found[:10]
+                    ],
+                }
+            )
+            if len(hits) >= limit:
+                break
+
+    return {
+        "binary": a["binary"],
+        "regex": str(a["regex"]),
+        "functions_cached": reused,
+        "functions_decompiled": built,
+        "functions_unreadable": unreadable,
+        "matched": len(hits),
+        "cache": str(bucket),
+        "hits": hits,
+    }
+
+
 def cmd_xrefs(a: dict[str, Any]) -> dict[str, Any]:
     e = _entry(a["binary"])
     p = e["program"]
@@ -3643,6 +3913,54 @@ def cmd_rename(a: dict[str, Any]) -> dict[str, Any]:
         p.endTransaction(tx, True)
     saved = _save(p, "ghlab rename")
     return {"renamed": str(fn.getName()), "addr": str(fn.getEntryPoint()), "saved_via": saved}
+
+
+def cmd_set_var(a: dict[str, Any]) -> dict[str, Any]:
+    """Rename a local variable or parameter inside one function.
+
+    `rename` only touches functions/symbols in the listing; a decompiler-local like
+    `local_18` or a stale `param_1` is not a symbol there, so it name-matches nothing.
+    This reaches the function's decompiler symbol map, updates the variable in the
+    database (so every use follows), and saves -- which purges the decompile cache so
+    the next decompile shows the new name instead of the old one.
+    """
+    from ghidra.program.model.pcode import HighFunctionDBUtil
+    from ghidra.program.model.symbol import SourceType
+
+    e = _entry(a["binary"])
+    p = e["program"]
+    fn = _function(e, a["target"])
+    if fn is None:
+        hint = _function_suggestions(p, a["target"])
+        raise KeyError(f"function {a['target']!r} not found{hint}")
+    old, new = str(a["old"]), str(a["new"])
+    if not new.isidentifier():
+        raise ValueError(f"new name {new!r} is not a valid C identifier")
+    res = e["decomp"].decompileFunction(fn, _num(a, "timeout", 60), MONITOR)
+    if not res.decompileCompleted():
+        raise ValueError(f"decompiler said: {_decomp_failure(res)}")
+    lsm = res.getHighFunction().getLocalSymbolMap()
+    seen: list[str] = []
+    symbol = None
+    for sym in lsm.getSymbols():
+        name = str(sym.getName())
+        seen.append(name)
+        if name == old:
+            symbol = sym
+            break
+    if symbol is None:
+        shown = ", ".join(seen[:20]) + (" ..." if len(seen) > 20 else "")
+        raise KeyError(f"variable {old!r} not found in {fn.getName()}; saw {shown or '(none)'}")
+    with _edit(p, "ghlab-set-var"):
+        HighFunctionDBUtil.updateDBVariable(symbol, new, None, SourceType.USER_DEFINED)
+    saved = _save(p, "ghlab set_var", e)
+    return {
+        "function": str(fn.getName()),
+        "was": old,
+        "renamed": new,
+        "variables": len(seen),
+        "saved_via": saved,
+    }
 
 
 COMMENT_TYPES = {"plate", "pre", "post", "eol", "repeatable"}
@@ -7354,6 +7672,7 @@ def _map_rows(e, functions: list[Any], op: str, grep: re.Pattern[str] | None, hi
                 if cache_path is not None:
                     with contextlib.suppress(OSError):
                         _cache_write(cache_path, code)
+                        _sidecar_write(cache_path, _cache_meta(fn))
             if grep is not None:
                 found = _grep_code(code, grep)
                 item["hits"] = len(found)
@@ -7833,12 +8152,37 @@ def cmd_job(a: dict[str, Any]) -> dict[str, Any]:
 
 
 def cmd_cancel(a: dict[str, Any]) -> dict[str, Any]:
-    """Ask a running or queued job to stop.
+    """Ask a running or queued job -- or one in-flight *request* -- to stop.
 
     Ghidra checks its monitor between steps, so this stops *between* steps: a single
     long decompile finishes first.  Saying that in the reply is cheaper than letting a
     caller conclude the flag did nothing.
+
+    `rid` is the other half: a synchronous call (`decompile` of a big function) used to
+    be uncancellable because `cancel` only knew job ids.  The request is serialized by
+    LOCK, so one global monitor is exactly the right target -- but it must only be
+    flipped when the named request is the one holding it, or a stray `cancel rid=`
+    would flag every later call.
     """
+    rid = str(a.get("rid") or "").strip()
+    if rid:
+        busy = _INFLIGHT.get("rid")
+        if busy != rid:
+            running = (
+                f"; {_INFLIGHT.get('cmd')} (rid={busy}) is running" if busy else "; nothing is running"
+            )
+            raise KeyError(f"no request {rid!r} is running{running}")
+        with contextlib.suppress(Exception):
+            if MONITOR is not None:
+                MONITOR.cancel()
+        # Remember *why* the monitor is flagged: `ping` is unlocked and would otherwise
+        # reset it between two steps of the very call we are trying to stop.
+        _INFLIGHT["cancelled"] = True
+        return {
+            "cancel_requested": [rid],
+            "note": "the call sees the flag between Ghidra steps; a single long "
+            "decompile still finishes before it returns",
+        }
     if a.get("all"):
         targets = [j for j in JOBS.values() if j["state"] in ("queued", "running")]
         idle = "nothing is queued or running; cancel has nothing to stop"
@@ -7870,28 +8214,31 @@ def cmd_cancel(a: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def dispatch(cmd: str, params: dict[str, Any]) -> Any:
+def dispatch(cmd: str, params: dict[str, Any], rid: str = "") -> Any:
     """Run one command.  Everything that touches Ghidra takes LOCK first.
 
     `ping`, `job` and `cancel` do not: they exist to *ask about* or *interrupt* a
     running command, so queueing them behind it would answer the wrong question.
+    `rid` names this call so `cancel rid=...` can reach it while it runs.
     """
     if cmd in _UNLOCKED:
-        return _run(cmd, params, track=False)
+        return _run(cmd, params, track=False, rid=rid)
     with LOCK:
         # `ping` is served to *ask* what is running, so it must never claim to be
         # the thing that is running. Everything else is marked only once it holds
         # the lock: a request queued behind a slow decompile is not "running".
-        return _run(cmd, params, track=cmd != "ping")
+        return _run(cmd, params, track=cmd != "ping", rid=rid)
 
 
-def _run(cmd: str, params: dict[str, Any], track: bool) -> Any:
+def _run(cmd: str, params: dict[str, Any], track: bool, rid: str = "") -> Any:
     if track:
         _INFLIGHT["cmd"] = cmd
         _INFLIGHT["started"] = time.monotonic()
         _INFLIGHT["since"] = time.strftime("%H:%M:%S")
+        _INFLIGHT["rid"] = rid or None
+        _INFLIGHT["cancelled"] = False
     try:
-        if not _jobs_active():
+        if not _jobs_active() and not _INFLIGHT.get("cancelled"):
             # a job cancelled *after* it had already finished never reached the reset in
             # _job_thread, so the monitor stayed flagged and every later decompile came
             # back "decompiler said: " with no message at all
@@ -7914,6 +8261,8 @@ def _run(cmd: str, params: dict[str, Any], track: bool) -> Any:
             _INFLIGHT["cmd"] = None
             _INFLIGHT["started"] = 0.0
             _INFLIGHT["since"] = None
+            _INFLIGHT["rid"] = None
+            _INFLIGHT["cancelled"] = False
 
 
 def _jobs_active() -> bool:
@@ -7936,6 +8285,8 @@ def in_flight() -> dict[str, Any]:
         "cmd": cmd,
         "elapsed_s": round(time.monotonic() - started, 1) if started else None,
         "since": _INFLIGHT.get("since"),
+        "rid": _INFLIGHT.get("rid"),
+        "cancelled": bool(_INFLIGHT.get("cancelled")),
     }
 
 
@@ -8053,6 +8404,7 @@ HANDLERS = {
     "scan": cmd_scan,
     "offsets": cmd_offsets,
     "struct": cmd_struct,
+    "structs": cmd_structs,
     "imports": cmd_imports,
     "exports": cmd_exports,
     "symbols": cmd_symbols,
@@ -8062,12 +8414,14 @@ HANDLERS = {
     "bytes": cmd_bytes,
     "disasm": cmd_disasm,
     "rename": cmd_rename,
+    "set_var": cmd_set_var,
     "comment": cmd_comment,
     "graph": cmd_graph,
     "digest": cmd_digest,
     "find": cmd_find,
     "decrypt": cmd_decrypt,
     "index": cmd_index,
+    "search": cmd_search,
     "diff": cmd_diff,
     "emulate": cmd_emulate,
     "patch": cmd_patch,

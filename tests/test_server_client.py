@@ -37,8 +37,8 @@ class StubSession:
     def __init__(self):
         self.calls = []
 
-    def dispatch(self, cmd, params):
-        self.calls.append((cmd, params))
+    def dispatch(self, cmd, params, rid=""):
+        self.calls.append((cmd, params, rid))
         if cmd == "ping":
             return {"service": "stub", "binaries": ["stub.exe"]}
         if cmd == "binaries":
@@ -48,7 +48,7 @@ class StubSession:
         raise KeyError(f"stub has no {cmd}")
 
 
-class ServerTest(unittest.TestCase):
+class _HttpBase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.stub = StubSession()
@@ -66,6 +66,8 @@ class ServerTest(unittest.TestCase):
         cls.httpd.server_close()
         session.dispatch = cls._real_dispatch  # ty: ignore[invalid-assignment]
 
+
+class ServerTest(_HttpBase):
     def test_ping(self):
         self.assertEqual(self.client.call("ping")["service"], "stub")
 
@@ -219,7 +221,7 @@ class ServerTest(unittest.TestCase):
         lines: list[str] = []
         blocker = threading.Event()
 
-        def slow(cmd, params):
+        def slow(cmd, params, rid=""):
             blocker.wait(2)
             return {"service": "stub"}
 
@@ -450,3 +452,31 @@ class ServePidfileTest(unittest.TestCase):
         self.assertEqual(
             [e for e in events if e != "serve"], ["bind", ("write", str(path)), "close"]
         )
+
+
+class RequestIdTest(_HttpBase):
+    """Every reply names its request, so `cancel rid=` has something to address."""
+
+    def test_a_reply_carries_a_minted_rid(self):
+        payload = self.client.raw({"cmd": "ping"})
+        self.assertTrue(str(payload["rid"]).startswith("r"))
+
+    def test_a_client_supplied_rid_is_echoed_and_not_a_parameter(self):
+        self.stub.calls.clear()
+        payload = self.client.raw({"cmd": "ping", "rid": "mcp-42"})
+        self.assertEqual(payload["rid"], "mcp-42")
+        self.assertEqual(self.stub.calls[-1][1], {})  # validate() never saw `rid`
+
+    def test_the_stub_is_told_the_rid(self):
+        self.stub.calls.clear()
+        self.client.raw({"cmd": "ping", "rid": "mcp-43"})
+        self.assertEqual(self.stub.calls[-1][2], "mcp-43")
+
+    def test_an_error_reply_carries_the_rid_too(self):
+        body = json.dumps({"cmd": "no-such-cmd", "rid": "mcp-44"}).encode()
+        req = urllib.request.Request(
+            self.client.url, data=body, headers={"Content-Type": "application/json"}
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(req, timeout=10)
+        self.assertEqual(json.loads(ctx.exception.read())["rid"], "mcp-44")

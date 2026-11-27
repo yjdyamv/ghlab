@@ -3,6 +3,9 @@
 import contextlib
 import io
 import json
+import os
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -29,9 +32,9 @@ class Fake:
         return self.result
 
 
-def handle(message, call=None):
+def handle(message, call=None, calls=None):
     """`mcp.handle` answers None for notifications; these tests never send one."""
-    reply = mcp.handle(message, call if call is not None else Fake())
+    reply = mcp.handle(message, call if call is not None else Fake(), calls)
     assert reply is not None, message
     return reply
 
@@ -58,10 +61,10 @@ class ProtocolTest(unittest.TestCase):
         self.assertEqual(reply["error"]["code"], -32601)
 
     def test_tools_are_few_and_well_formed(self):
-        tools = mcp.TOOLS
+        tools = mcp.active_tools()
         # The point of the cap is "the facade stays a short list", not a fixed number:
         # raise it only when a daemon command that answers a question is missing here.
-        self.assertLessEqual(len(tools), 39, "MCP facade should stay small")
+        self.assertLessEqual(len(tools), 47, "MCP facade should stay small")
         names = [t["name"] for t in tools]
         self.assertEqual(len(names), len(set(names)))
         for tool in tools:
@@ -89,7 +92,7 @@ class ProtocolTest(unittest.TestCase):
 
     def test_tools_list(self):
         reply = handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, Fake())
-        self.assertEqual(len(reply["result"]["tools"]), len(mcp.TOOLS))
+        self.assertEqual(len(reply["result"]["tools"]), len(mcp.active_tools()))
 
 
 class ToolCallTest(unittest.TestCase):
@@ -228,6 +231,91 @@ class StdioTest(unittest.TestCase):
         replies = [json.loads(line) for line in out.getvalue().splitlines()]
         self.assertEqual([r["id"] for r in replies], [1, 2, None])
         self.assertEqual(replies[2]["error"]["code"], -32700)
+
+    def test_a_slow_call_does_not_block_the_reader(self):
+        """One 60 s decompile used to make the session deaf: no ping, no cancel."""
+        gate = threading.Event()
+
+        def call(cmd, **params):
+            if cmd == "digest":
+                gate.wait(5)
+            return {"ok": True}
+
+        lines = [
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "ghlab_digest", "arguments": {"binary": "a.exe"}},
+                }
+            ),
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping"}),
+        ]
+        out = io.StringIO()
+        threading.Timer(0.2, gate.set).start()
+        code = mcp.serve(io.StringIO(chr(10).join(lines) + chr(10)), out, call)
+        self.assertEqual(code, 0)
+        self.assertEqual([json.loads(x)["id"] for x in out.getvalue().splitlines()], [2, 1])
+
+    def test_a_cancel_notification_while_a_call_runs_stops_it(self):
+        """The notification has to overtake the call it cancels, so stdin must stay live."""
+        read_fd, write_fd = os.pipe()
+        stdin = os.fdopen(read_fd, "r", encoding="utf-8")
+        out = io.StringIO()
+        started, cancelled = threading.Event(), []
+        seen = {}
+
+        def call(cmd, **params):
+            seen["rid"] = params.get("rid")
+            started.set()
+            for _ in range(500):
+                if cancelled:
+                    break
+                time.sleep(0.01)
+            return {"ok": True}
+
+        def run():
+            mcp.serve(stdin, out, call, cancel=cancelled.append)
+
+        worker = threading.Thread(target=run)
+        worker.start()
+        write_fd and os.write(
+            write_fd,
+            (
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {"name": "ghlab_digest", "arguments": {"binary": "a.exe"}},
+                    }
+                )
+                + chr(10)
+            ).encode("utf-8"),
+        )
+        self.assertTrue(started.wait(5))
+        os.write(
+            write_fd,
+            (
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "notifications/cancelled",
+                        "params": {"requestId": 1},
+                    }
+                )
+                + chr(10)
+            ).encode("utf-8"),
+        )
+        os.close(write_fd)
+        worker.join(10)
+        stdin.close()
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(cancelled, [seen["rid"]])
+        replies = [json.loads(x) for x in out.getvalue().splitlines()]
+        self.assertEqual([r["id"] for r in replies], [1])
+        self.assertEqual(replies[0]["error"]["code"], -32800)
 
 
 class StreamEncodingTest(unittest.TestCase):
@@ -412,3 +500,170 @@ class AutostartTest(unittest.TestCase):
         ):
             self.assertFalse(mcp._start_target(self.target()))
         self.assertIn("autostart of proj failed", err.getvalue())
+
+
+def call_tool_msg(name, arguments, mid=3):
+    return {
+        "jsonrpc": "2.0",
+        "id": mid,
+        "method": "tools/call",
+        "params": {"name": name, "arguments": arguments},
+    }
+
+
+class AnnotationTest(unittest.TestCase):
+    """Clients auto-approve reads and prompt on writes only if we say which is which."""
+
+    def setUp(self):
+        os.environ.pop("GHLAB_MCP_WRITE", None)
+        os.environ.pop("GHLAB_MCP_PROFILE", None)
+
+    def tearDown(self):
+        os.environ.pop("GHLAB_MCP_WRITE", None)
+        os.environ.pop("GHLAB_MCP_PROFILE", None)
+
+    def test_every_offered_tool_carries_boolean_hints(self):
+        for tool in mcp.active_tools():
+            hints = tool["annotations"]
+            for key in ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"):
+                self.assertIsInstance(hints[key], bool, f"{tool['name']}.{key}")
+            self.assertTrue(hints["title"], tool["name"])
+
+    def test_reads_are_read_only_and_note_is_not_destructive(self):
+        hints = {t["name"]: t["annotations"] for t in mcp.active_tools()}
+        self.assertTrue(hints["ghlab_decompile"]["readOnlyHint"])
+        self.assertFalse(hints["ghlab_decompile"]["destructiveHint"])
+        # ghlab_note writes a file, but it only ever appends: no confirmation needed.
+        self.assertFalse(hints["ghlab_note"]["readOnlyHint"])
+        self.assertFalse(hints["ghlab_note"]["destructiveHint"])
+
+    def test_write_tools_are_hidden_until_asked_for(self):
+        hidden = {t["name"] for t in mcp.active_tools()}
+        for name in mcp._WRITE_TOOLS:
+            self.assertNotIn(name, hidden)
+        with mock.patch.dict(os.environ, {"GHLAB_MCP_WRITE": "1"}):
+            hints = {t["name"]: t["annotations"] for t in mcp.active_tools()}
+            for name in mcp._WRITE_TOOLS:
+                self.assertIn(name, hints)
+                self.assertFalse(hints[name]["readOnlyHint"])
+                self.assertTrue(hints[name]["destructiveHint"])
+
+    def test_a_hidden_tool_explains_the_switch_instead_of_unknown_tool(self):
+        fake = Fake()
+        reply = handle(call_tool_msg("ghlab_patch", {"binary": "a.exe", "addr": "0x1000"}), fake)
+        self.assertTrue(reply["result"]["isError"])
+        text = reply["result"]["content"][0]["text"]
+        self.assertIn("GHLAB_MCP_WRITE", text)
+        self.assertEqual(fake.calls, [], "a refused tool must not reach the daemon")
+
+    def test_write_tool_forwards_once_enabled(self):
+        with mock.patch.dict(os.environ, {"GHLAB_MCP_WRITE": "1"}):
+            fake = Fake({"patched": True})
+            reply = handle(
+                call_tool_msg(
+                    "ghlab_rename", {"binary": "a.exe", "target": "0x401000", "new": "dec"}
+                ),
+                fake,
+            )
+        self.assertFalse(reply["result"].get("isError"))
+        self.assertEqual(
+            fake.calls, [("rename", {"binary": "a.exe", "target": "0x401000", "new": "dec"})]
+        )
+
+
+class ProfileTest(unittest.TestCase):
+    def setUp(self):
+        os.environ.pop("GHLAB_MCP_PROFILE", None)
+
+    def tearDown(self):
+        os.environ.pop("GHLAB_MCP_PROFILE", None)
+
+    def test_core_profile_is_the_workflow_not_the_catalogue(self):
+        with mock.patch.dict(os.environ, {"GHLAB_MCP_PROFILE": "core"}):
+            names = [t["name"] for t in mcp.active_tools()]
+        self.assertEqual(sorted(names), sorted(mcp._CORE_TOOLS))
+        self.assertLessEqual(len(names), 8)
+
+    def test_core_profile_refuses_the_rest_with_the_way_out(self):
+        with mock.patch.dict(os.environ, {"GHLAB_MCP_PROFILE": "core"}):
+            reply = handle(call_tool_msg("ghlab_vtables", {"binary": "a.exe"}), Fake())
+        self.assertTrue(reply["result"]["isError"])
+        text = reply["result"]["content"][0]["text"]
+        self.assertIn("GHLAB_MCP_PROFILE", text)
+        self.assertIn("ghlab vtables", text)
+
+    def test_unknown_profile_warns_on_stderr_and_stays_full(self):
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, {"GHLAB_MCP_PROFILE": "bogus"}):
+            mcp._profile._warned = False  # ty: ignore[unresolved-attribute]
+            with contextlib.redirect_stderr(err):
+                names = [t["name"] for t in mcp.active_tools()]
+            mcp._profile._warned = False  # ty: ignore[unresolved-attribute]
+        self.assertIn("unknown GHLAB_MCP_PROFILE", err.getvalue())
+        self.assertGreater(len(names), 8)
+
+
+class CancelTest(unittest.TestCase):
+    """A client that gives up must be able to stop the daemon, not just stop listening."""
+
+    def test_cancel_reaches_the_daemon_and_the_call_answers_minus_32800(self):
+        started, release = threading.Event(), threading.Event()
+        cancelled: list[str] = []
+        calls = mcp._InFlight(cancel=cancelled.append)
+        answer: dict = {}
+
+        def slow(cmd, **params):
+            started.set()
+            release.wait(5)
+            return {"ok": True}
+
+        def run():
+            answer["reply"] = mcp.handle(
+                call_tool_msg("ghlab_digest", {"binary": "a.exe"}), slow, calls
+            )
+
+        worker = threading.Thread(target=run)
+        worker.start()
+        self.assertTrue(started.wait(5))
+        self.assertIsNone(
+            mcp.handle(
+                {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 3}},
+                slow,
+                calls,
+            )
+        )
+        self.assertEqual(len(cancelled), 1)
+        self.assertTrue(cancelled[0].startswith("mcp"), cancelled[0])
+        release.set()
+        worker.join(5)
+        self.assertEqual(answer["reply"]["error"]["code"], -32800)
+        self.assertEqual(calls.busy(), [])
+
+    def test_the_rid_travels_with_the_call(self):
+        fake = Fake()
+        handle(call_tool_msg("ghlab_digest", {"binary": "a.exe"}), fake, mcp._InFlight())
+        cmd, params = fake.calls[0]
+        self.assertEqual(cmd, "digest")
+        self.assertTrue(params["rid"].startswith("mcp"))
+        self.assertEqual(params["binary"], "a.exe")
+
+    def test_unknown_request_id_cancels_nothing(self):
+        cancelled: list[str] = []
+        calls = mcp._InFlight(cancel=cancelled.append)
+        self.assertIsNone(
+            mcp.handle(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "notifications/cancelled",
+                    "params": {"requestId": 99},
+                },
+                Fake(),
+                calls,
+            )
+        )
+        self.assertEqual(cancelled, [])
+
+    def test_without_a_tracker_nothing_is_added_to_the_parameters(self):
+        fake = Fake()
+        handle(call_tool_msg("ghlab_digest", {"binary": "a.exe"}), fake)
+        self.assertEqual(fake.calls, [("digest", {"binary": "a.exe"})])

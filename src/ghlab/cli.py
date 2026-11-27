@@ -7,6 +7,7 @@ import contextlib
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -1471,8 +1472,135 @@ def cmd_doctor(args) -> int:
     return 0
 
 
-# Every client speaks the same stdio protocol; only the file and the key names differ.
-# Each entry: (where the file lives, the renderer for that file's dialect).
+# `selftest` exists because this project has no CI to run the suite for you: it runs the
+# same tests a maintainer would, in a child interpreter, and prints one line per tier.
+# A failure is reported by its tail, not its whole log -- the log is 700 lines of dots
+# and the four lines that matter are at the bottom.
+_SELFTEST_TIERS: tuple[tuple[str, str, dict[str, str]], ...] = (
+    ("offline", "test_*.py", {}),
+    ("live", "test_live*.py", {"GHLAB_LIVE": "1"}),
+)
+
+_COUNT_RE = re.compile(r"^(?:FAILED|OK)\b(?:\s*\((.*)\))?", re.M)
+_RAN_RE = re.compile(r"^Ran (\d+) tests? in ([\d.]+)s", re.M)
+
+
+def _selftest_run(root: Path, pattern: str, extra: dict[str, str], timeout: float) -> dict:
+    """One tier, in a child interpreter, summarised.
+
+    A child (not `unittest.main` in-process) because the suite imports pyghidra lazily
+    and a JVM started by one tier would leak into the next; also because a test that
+    calls `sys.exit` should not take the reporter down with it.
+    """
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(
+        p for p in (str(root / "src"), env.get("PYTHONPATH", "")) if p
+    )
+    env["PYTHONIOENCODING"] = "utf-8"
+    env.update(extra)
+    cmd = [
+        sys.executable,
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "tests",
+        "-p",
+        pattern,
+    ]
+    started = time.monotonic()
+    timed_out = False
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(root),
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+        text, code = (proc.stdout or "") + (proc.stderr or ""), proc.returncode
+    except subprocess.TimeoutExpired as ex:
+        timed_out = True
+        part = ex.stdout or ""
+        if isinstance(part, bytes):
+            part = part.decode("utf-8", "replace")
+        text, code = part, -1
+    ran = _RAN_RE.search(text)
+    tail = _COUNT_RE.search(text)
+    counts: dict[str, int] = {}
+    if tail and tail.group(1):
+        for item in tail.group(1).split(","):
+            key, _, value = item.partition("=")
+            if value.strip().isdigit():
+                counts[key.strip()] = int(value)
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    return {
+        "tier": pattern,
+        "ok": code == 0,
+        "timed_out": timed_out,
+        "tests": int(ran.group(1)) if ran else 0,
+        "failures": counts.get("failures", 0),
+        "errors": counts.get("errors", 0),
+        "skipped": counts.get("skipped", 0),
+        "ms": int(1000 * (time.monotonic() - started)),
+        "tail": lines[-40:],
+    }
+
+
+def cmd_selftest(args) -> int:
+    """Run the test suite on *this* machine -- the job a CI badge would do.
+
+    `--live` adds the tier that stands up a throwaway daemon and drives it with the
+    smallest sample binary the OS ships, so "it works on my machine" is one command.
+    """
+    root = _repo_root()
+    if root is None or not (root / "tests").is_dir():
+        print(
+            "ghlab: no test tree next to this install (a wheel does not ship tests); "
+            "run selftest from a checkout",
+            file=sys.stderr,
+        )
+        return 2
+    wanted = [t for t in _SELFTEST_TIERS if t[0] == "offline" or args.live]
+    results = []
+    for name, pattern, extra in wanted:
+        if name == "live":
+            print(f"ghlab: running the {name} tier (a throwaway daemon; ~30s) ...", file=sys.stderr)
+        result = _selftest_run(root, pattern, extra, args.timeout)
+        result["tier"] = name
+        results.append(result)
+    ok = all(r["ok"] for r in results)
+    if args.json:
+        _print_json({"ok": ok, "python": platform.python_version(), "tiers": results})
+        return 0 if ok else 1
+    print(f"ghlab selftest  (ghlab {__version__}, python {platform.python_version()})")
+    for r in results:
+        spent = f"{r['ms'] / 1000:.1f}s"
+        if r["timed_out"]:
+            said = f"timed out after {spent}"
+        elif r["tests"] == 0:
+            said = "no tests collected"
+        else:
+            said = (
+                f"{r['tests']} tests, {r['failures']} failed, "
+                f"{r['errors']} errors, {r['skipped']} skipped"
+            )
+        print(f"  {'ok  ' if r['ok'] else 'FAIL'}  {r['tier']:<8} {said:<48} {spent}")
+        if not r["ok"]:
+            for line in r["tail"]:
+                print(f"        {line}")
+        elif r["tests"] and r["skipped"] == r["tests"]:
+            print("        -> every test skipped; run `ghlab doctor` for the missing piece")
+    if ok:
+        print("\nall tiers passed")
+        return 0
+    print("\nset GHLAB_DEBUG=1 for the daemon's own log; paste the lines above into a bug report")
+    return 1
+
+
 # Every client speaks the same stdio protocol; only the file and the key names differ.
 # ``mcpconfig`` owns the shapes and the writing; these are the human-facing labels.
 _MCP_CLIENTS: dict[str, str] = {
@@ -2424,7 +2552,7 @@ class _Parser(argparse.ArgumentParser):
 _HELP_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
         "the machine and the daemon",
-        ("setup", "doctor", "projects", "serve", "start", "stop", "status"),
+        ("setup", "doctor", "selftest", "projects", "serve", "start", "stop", "status"),
     ),
     (
         "questions (read-only)",
@@ -2447,6 +2575,7 @@ _HELP_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "scan",
             "offsets",
             "struct",
+            "structs",
             "types",
             "graph",
             "digest",
@@ -2462,6 +2591,7 @@ _HELP_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "emulate",
             "decrypt",
             "diff",
+            "search",
             "similar",
             "cross-xref",
             "slice",
@@ -2476,6 +2606,7 @@ _HELP_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "import",
             "analyze",
             "rename",
+            "set-var",
             "comment",
             "bookmark",
             "note",
@@ -2684,6 +2815,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=cmd_doctor)
 
+    p = sub.add_parser(
+        "selftest",
+        help="run this checkout's test suite here (--live adds a throwaway daemon)",
+    )
+    p.add_argument("--live", action="store_true", help="also run the end-to-end tier (~30s)")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.add_argument("--timeout", type=_int_arg, default=1800, help="per-tier timeout in seconds")
+    p.set_defaults(func=cmd_selftest)
+
     p = sub.add_parser("ping", parents=[common], help="daemon + project summary")
     p.set_defaults(func=lambda a: _call(a, "ping"))
 
@@ -2779,6 +2919,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-g", "--grep", default=None, help="keep only lines matching this regex")
     p.add_argument("-n", "--limit", type=_int_arg, default=25, help="max functions")
     p.add_argument("--max-lines", type=_int_arg, default=0)
+    p.add_argument("--line-from", type=_int_arg, default=0, help="first line of a long function")
+    p.add_argument("--line-to", type=_int_arg, default=0, help="last line (default: end)")
+    p.add_argument("--context", type=_int_arg, default=0, help="lines around each --grep hit")
     p.add_argument("--refresh", action="store_true", help="ignore the decompiler cache")
     p.add_argument("--sig", action="store_true", help="signatures only (no decompiler)")
     p.add_argument("--code", action="store_true", help="include full source even when grepping")
@@ -2796,9 +2939,36 @@ def build_parser() -> argparse.ArgumentParser:
                 "limit": a.limit,
                 "max_lines": a.max_lines,
                 "sig": a.sig,
-                "include_code": True if (a.code or a.max_lines) else None,
+                "line_from": a.line_from,
+                "line_to": a.line_to,
+                "context": a.context,
+                "include_code": (
+                    True if (a.code or a.max_lines or a.line_from or a.line_to) else None
+                ),
                 "include_callees": a.callees,
                 "include_callers": a.callers,
+            },
+        )
+    )
+
+    p = sub.add_parser(
+        "search", parents=[common], help="grep the decompiled source of a whole program"
+    )
+    p.add_argument("binary")
+    p.add_argument("regex", help="regex over decompiled C, case-insensitive")
+    p.add_argument("-n", "--limit", type=_int_arg, default=200, help="max matching functions")
+    p.add_argument("--context", type=_int_arg, default=0, help="lines around each hit")
+    p.add_argument("--refresh", action="store_true", help="ignore and rebuild the cache")
+    p.set_defaults(
+        func=lambda a: _call(
+            a,
+            "search",
+            {
+                "binary": a.binary,
+                "regex": a.regex,
+                "limit": a.limit,
+                "context": a.context,
+                "refresh": a.refresh,
             },
         )
     )
@@ -2986,6 +3156,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--offset", default=None, help="only this field, e.g. 0x18")
     p.add_argument("--name", default=None, help="type name (default: <fn>_<base>_t)")
     p.add_argument("--types", default=None, help="override widths, e.g. 0x18=float,0x20=void *")
+    p.add_argument(
+        "--fields", default=None, help="name+type fields, e.g. 0x18=refcount:int,0x20=next:Foo *"
+    )
     p.add_argument("--pointer", default=None, help="offsets that are pointers, e.g. 0x20,0x28")
     p.add_argument("--create", action="store_true", help="install the type in the program")
     p.add_argument("-n", "--limit", type=_int_arg, default=200)
@@ -3000,11 +3173,24 @@ def build_parser() -> argparse.ArgumentParser:
                 "offset": a.offset,
                 "name": a.name,
                 "types": a.types,
+                "fields": a.fields,
                 "pointer": a.pointer,
                 "create": a.create,
                 "limit": a.limit,
             },
         ),
+    )
+
+    p = sub.add_parser(
+        "structs", parents=[common], help="read back the structs installed in the program"
+    )
+    p.add_argument("binary")
+    p.add_argument("-q", "--query", default=None, help="regex on the struct name")
+    p.add_argument("-n", "--limit", type=_int_arg, default=100)
+    p.set_defaults(
+        func=lambda a: _call(
+            a, "structs", {"binary": a.binary, "query": a.query, "limit": a.limit}
+        )
     )
 
     p = sub.add_parser(
@@ -3121,6 +3307,21 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("new")
     p.set_defaults(
         func=lambda a: _call(a, "rename", {"binary": a.binary, "target": a.target, "new": a.new})
+    )
+
+    p = sub.add_parser(
+        "set-var", parents=[common], help="rename a decompiler local/parameter in a function"
+    )
+    p.add_argument("binary")
+    p.add_argument("target")
+    p.add_argument("old", help="current variable name, e.g. local_18 or param_1")
+    p.add_argument("new", help="new C identifier")
+    p.set_defaults(
+        func=lambda a: _call(
+            a,
+            "set_var",
+            {"binary": a.binary, "target": a.target, "old": a.old, "new": a.new},
+        )
     )
 
     p = sub.add_parser("comment", parents=[common], help="set a comment")

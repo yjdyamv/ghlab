@@ -293,7 +293,7 @@ ghlab projects                                # 每个库的状态 + 里面有�
    `overview` **跨库聚合**，每行带 `project` 字段——"我手头有什么"本来就该一次问完。
 6. 目标库的 daemon 没起且开了 `GHLAB_AUTOSTART=1`：先把它启动（服务名会说清是哪个库），再重试一次；启动失败只试一次，不循环。
 
-MCP 侧多了一个 `ghlab_projects` 工具（35 个），agent 可以先看"哪个库有这个文件"再动手。
+MCP 侧多了一个 `ghlab_projects` 工具（46 个，默认暴露 38 个），agent 可以先看"哪个库有这个文件"再动手。
 
 ## 接 MCP（给别的 agent 用）
 
@@ -301,7 +301,8 @@ MCP 侧多了一个 `ghlab_projects` 工具（35 个），agent 可以先看"哪
 ghlab mcp          # stdio MCP server，转调本机 daemon
 ```
 
-只暴露 35 个"问问题"的工具，而不是把 200 个 Ghidra 动作一一映射：
+只暴露 43 个"问问题"的工具，而不是把 200 个 Ghidra 动作一一映射（默认露出 36 个：写工具要先开
+`GHLAB_MCP_WRITE=1`，`GHLAB_MCP_PROFILE=core` 再收窄到 8 个）：
 
 | 工具 | 干什么 |
 |---|---|
@@ -319,6 +320,7 @@ ghlab mcp          # stdio MCP server，转调本机 daemon
 | `ghlab_map` / `ghlab_types` / `ghlab_pdb` | 批量扫函数 / 批量写类型 / 吃 PDB 符号 |
 | `ghlab_struct` / `ghlab_fid` | 从 offset 反推结构体 / 用 FunctionID 库给函数命名 |
 | `ghlab_projects` | 有哪些库、哪些 daemon 在线、每个库装了什么（多项目路由的入口） |
+| `ghlab_rename` / `ghlab_set_var` / `ghlab_comment` / `ghlab_set_type` / `ghlab_patch` | **写回**（默认不出现在列表里）：改名、写注释、应用原型/类型、打补丁——agent 可以把结论留在库里，而不只是留在回答里 |
 
 还有资源：`ghlab://programs`（名字 + md5 + 架构 + 函数数）、`ghlab://program/<name>/digest`、`ghlab://program/<name>/notes`。
 
@@ -344,6 +346,10 @@ pi 里注册（`ghlab setup --print-mcp` 会按本机真实路径打印可直接
 ```
 
 - **`GHLAB_AUTOSTART=1`**：daemon 没起时首次工具调用自己把它拉起来（冷启 30–45s，之后毫秒级），agent 不需要先开 shell。
+- **`GHLAB_MCP_WRITE=1`**：把 `ghlab_rename` / `ghlab_set_var` / `ghlab_comment` / `ghlab_set_type` / `ghlab_patch`（以及本来就写库的 `ghlab_types` / `ghlab_pdb` / `ghlab_fid`）放进 `tools/list`。默认关：只读的 agent 不该离一次手滑的补丁只有一个参数那么近。
+- **`GHLAB_MCP_PROFILE=core`**：只露 8 个工具（`digest` / `find` / `decompile` / `xrefs` / `strings` / `functions` / `note` / `verify`），给上下文装不下 46 份 schema 的客户端；被藏起来的工具调用时会明确说"用 `GHLAB_MCP_PROFILE=full` 或直接跑 `ghlab <cmd>`"，不是一句 `unknown tool`。
+- **工具带 `annotations`**：`readOnlyHint` / `destructiveHint` / `idempotentHint`，客户端可以据此自动放行读、对写弹确认；`ghlab_note` 是"非只读但非破坏性"（只追加），`ghlab_patch` 才是破坏性。
+- **一个慢调用不堵住整个会话**：`tools/call` 在工作线程里跑（最多 8 个并发），stdin 始终有人读——所以客户端发 `notifications/cancelled` 能真的把 daemon 停下（请求带的 `rid` 会传给 daemon），回包是 `-32800`；以前一个 60s 反编译会让整个会话对 `ping` 都失联。
 - **一个 MCP 条目 = 一个 daemon**：换项目就再写一个条目（不同 `GHLAB_PORT` / `GHLAB_PROJECT_DIR`）。
 - `ghlab doctor` 负责回答"这台机器为什么跑不起来"。
 
@@ -362,7 +368,7 @@ pi 里注册（`ghlab setup --print-mcp` 会按本机真实路径打印可直接
 | Command Code | `~/.commandcode/mcp.json`（用户级；`cmd mcp add -s user`） | `mcpServers`，每条要 `transport: "stdio"` + `command`/`args`/`env`；工具名是 `mcp__ghlab__<tool>` |
 | Goose | `~/.config/goose/config.yaml` | `extensions`，用 `cmd` / `envs` / `timeout` |
 
-协议是标准 MCP，不需要每家单独适配：`initialize` 回显客户端请求的版本（支持 `2025-11-25` / `2025-06-18` / `2025-03-26` / `2024-11-05`，更新的版本回我们自己的 2025-11-25）；`logging/setLevel`、`resources/templates/list` 都有应答，不会在客户端日志里刷 `-32601`；工具报错按规范作为 `isError` 的工具结果返回，而不是协议错误（官方 Python SDK 已实测：35 个工具、2 个资源、2 个 prompt 都正常）。
+协议是标准 MCP，不需要每家单独适配：`initialize` 回显客户端请求的版本（支持 `2025-11-25` / `2025-06-18` / `2025-03-26` / `2024-11-05`，更新的版本回我们自己的 2025-11-25）；`logging/setLevel`、`resources/templates/list` 都有应答，不会在客户端日志里刷 `-32601`；工具报错按规范作为 `isError` 的工具结果返回，而不是协议错误（官方 Python SDK 已实测：46 个工具（默认 38 个）、2 个资源、2 个 prompt 都正常）。
 
 唯一需要每家自己调的是**超时**：默认 60s 的客户端会被冷启（30—45s）卡掉第一次调用，`--print-mcp pi|goose` 里写的是 300 秒（`GHLAB_TIMEOUT` 也默认 300）——够冷启和一次全量 `analyze`（350KB PE 约 130s），又不至于一个卡死的 daemon 让 agent 干等十五分钟。真正要跑几分钟的活交给 `ghlab job`，它立刻返回。
 
@@ -386,7 +392,7 @@ env 里的值全部是**写入那一刻、这台机器上**算出来的：`PYTHO
 | `analyze` | `binary` / `addr, full` | **增量分析**：`--addr` 只反汇编 + 建函数这一处（实测 2.3s，函数总数不变）；`--full` 重跑全量（notepad 实测 163s，比首次导入还慢——全量分析别当常用操作） |
 | `info` | `binary` | 语言、基址、MD5、函数数、段 |
 | `functions` | `binary` / `match, limit, offset` | 按名过滤列函数 |
-| `decompile` | `binary` / `targets, target, match, grep, limit, max_lines, include_code, include_callees, include_callers, timeout, refresh` | 单个 / 批量 / 服务端 grep；结果按 `md5+地址+签名+注释` 缓存到 `<项目>/.ghlab/cache/<md5>/`，热查询 2.5s → 0.19s；`patch`/`set-type`/`types`/`pdb`/`analyze` 保存后自动清空该程序的缓存，`--refresh` 仍可手动强制重算 |
+| `decompile` | `binary` / `targets, target, match, grep, limit, max_lines, include_code, include_callees, include_callers, timeout, refresh, line_from, line_to, context` | 单个 / 批量 / 服务端 grep；`--grep` 只回命中的行，`--context N` 再带上每处命中上下 N 行；几千行的巨型函数用 `--line-from/--line-to` 只取要看的那段（两侧标 `/* ... N lines above/below */`），不再只能截头；结果按 `md5+地址+签名+注释` 缓存到 `<项目>/.ghlab/cache/<md5>/`，热查询 2.5s → 0.19s；`patch`/`set-type`/`types`/`pdb`/`analyze` 保存后自动清空该程序的缓存，`--refresh` 仍可手动强制重算 |
 | `strings` | `binary` / `query, limit, offset, refs` | 字符串数据搜索；`--refs` 顺带给出引用它的函数（含大小），并在头部汇总“哪个函数用的字符串最多”（实测 0.28s / 4 条） |
 | `xrefs` | `binary` / `target, targets` | 引用者：谁引用了这个地址/函数（每行带来源内存块，`.pdata`/`.reloc` 里的 `DATA` 是异常/重定位记录，不是函数指针表） |
 | `imports` | `binary` / `match, query, group, limit` | **导入下钻**：每个导入的 distinct 调用者数 + 最大的 3 个调用者 + 风险组（`digest` 只给计数，这个给名字）。`--group` 取值 anti/crypto/exec/file/inject/network/registry/ui，写错会报错并列出合法值 |
@@ -399,17 +405,20 @@ env 里的值全部是**写入那一刻、这台机器上**算出来的：`PYTHO
 | `disasm` | `binary` / `target` 或 `addr`, `count` | 指令清单（`addr`/`bytes`/`text`），直接取 listing 的渲染文本。反编译器会重命名并合并变量，所以「这条 store 到底写的是哪个寄存器」只能看这个；`target` 从函数入口开始，否则从 `addr`；沿 listing 走，跨基本块，上限 4096 条 |
 | `scan` | `binary, offset`（或 `hex`）/ `range, func, limit, op, stack, imm, writes, sequence, window` | **位移搜索**：谁在读写结构体的 `+0xNN` 字段（指令级，不是反编译文本 grep）。`--op` 过滤助记符（如只看 `MOVSS`/`MULSS` 找 float 字段），`--func`/`--range` 限定范围，默认排除 `[RSP/RBP±]` 栈局部变量（`--stack` 放回）；`--writes` 只看写入（偏移在目的操作数），`--imm 4` / `--imm 0..5` 只看立即数匹配的指令（回答"谁把常量 4 存进 +0x44"）；**不给 `offset`/`hex` 时 `--imm` 自己就是一次扫描**，直接找某个立即数的所有出现（"谁提到属性 id `0xe0000041`"），这是查属性 id、哨兵常量唯一省事的办法。给 `--hex` 则改成**掩码字节搜索**（`48 8B ?? 05`），返回命中地址 + 所在段 + 所属函数。实测 650 万条指令 38s |
 | `offsets` | `binary, target` / `offset, limit` | 把函数里每个 `[base+disp]` 归属到具体形参/局部变量 |
-| `struct` | `binary, target` / `base, offset, name, types, pointer, create, limit` | **结构体推断**：把一个函数里同一 base 的字段访问按访问宽度投票成类型，缺口用 padding 补齐（偏移必须与代码一致），输出可直接编译的 C decl；`--types 0x18=float,0x20=void *` 人工纠正宽度，`--pointer 0x20` 标指针，`--create` 直接装进程序（之后 `set-type` 就能引用）；`offsets` 看归属，这个看布局 |
-| `rename` | `binary, target, new` | 重命名并保存 |
+| `struct` | `binary, target` / `base, offset, name, types, fields, pointer, create, limit` | **结构体推断**：把一个函数里同一 base 的字段访问按访问宽度投票成类型，缺口用 padding 补齐（偏移必须与代码一致），输出可直接编译的 C decl；`--types 0x18=float` 纠正宽度，`--fields 0x18=refcount:int,0x20=next:Foo *` 顺势给字段起名（名字+类型一起），`--pointer 0x20` 标指针，`--create` 直接装进程序（之后 `set-type` 就能引用）；`offsets` 看归属，这个看布局 |
+| `structs` | `binary` / `query, limit` | **结构体读回**：把程序里已安装的结构体（来自 `struct --create`、PDB 或手工）连同每个字段的 offset/类型/大小列出来——`struct` 的逆操作，用来核对装进去的布局而不是重新推断一遍 |
+| `rename` | `binary, target, new` | 重命名函数并保存 |
+| `set_var` | `binary, target, old, new` / `timeout` | **改变量名**：把函数内的反编译局部变量/参数改名（`local_18`→`buf`、`param_1`→`ctx`）。`rename` 只动 listing 里的符号，够不到这些反编译局部量；这条进 decompiler 的符号表并用 `HighFunctionDBUtil.updateDBVariable` 写库，所有用法跟着变，保存后自动清缓存，下次 decompile 就是新名字 |
 | `comment` | `binary, target, text` / `type` | 写注释并保存（type: plate/pre/post/eol，默认 plate；`decompiler` → pre） |
 | `graph` | `binary, target` / `direction, depth, limit, format, out` | 调用树 BFS；`--format dot/mermaid/svg` 出图，`--out` 落盘（svg 是自绘的，无需 graphviz；dot 想再加工就交给 graphviz） |
 | `overview` | – | **项目总览**：每个程序的函数数/字符串数/导入数/结论数/失败断言数 + 最后一次改动（走索引，实测 3 个程序 2.7s） |
 | `journal` | – / `binary, op, since, limit` | **变更日志**（`.ghlab/journal.jsonl`）：所有写操作自动记录（import/analyze/rename/comment/patch/set_type/types/pdb/note/bookmark），失败也记 |
 | `audit` | – / `binary` | **全项目复算**：把所有结论里的断言重算一遍，列出 FAIL/UNKNOWN |
 | `job` | `run` / `binary, args, list, id, wait` | **后台跑长任务**：`job run=scan binary=fw.bin args="op=decompile;grep=memcpy"` 立刻返回 job 号，`--list` 看队列、`--id j3` 取结果；`--wait` 退回同步语义。参数在这里就校验，写错是协议错误而不是一个没人看的失败任务 |
-| `cancel` | – / `id, all` | **停任务**：翻共享 monitor 的标志位，Ghidra 只在步骤之间检查，所以单个长 decompile 会把当前步跑完（回复里直说）。取消是唯一的例外：它不排队等 LOCK，否则要停的任务自己也停不掉 |
+| `cancel` | – / `id, all, rid` | **停任务**：翻共享 monitor 的标志位，Ghidra 只在步骤之间检查，所以单个长 decompile 会把当前步跑完（回复里直说）。取消是唯一的例外：它不排队等 LOCK，否则要停的任务自己也停不掉。`--rid` 停**正在跑的那个同步请求**（每个回包里都带 `rid`；daemon 串行执行，所以带上 `rid` 的取消是精确的，过期 `rid` 会报错而不会误伤下一个调用） |
 | `digest` | `binary` / `top, strings` | **一次性 triage**：入口链、按风险分组的导入、API 组合、字符串分类、调用图枢纽、函数大小分布（实测 notepad ≈450 token / 2.7s） |
 | `index` | `binary` / `refresh` | **持久索引**：一次全扫把每个函数的 strings/imports/callees/常量/大小写进 `<project>/.ghlab/index/<binary>.json`；`find`/`diff`/`similar`/`campaign` 都改读索引，`(md5, modification number)` 变了就自动重建 |
+| `search` | `binary`, `regex` / `context, limit, refresh` | **全库反编译检索**：对整程序的每个函数做一次服务端正则（大小写不敏感），结果落进 `decompile` 用的同一份磁盘缓存，所以命中后单独 `decompile` 是缓存读；一次构建后每次搜索都是目录 grep，不用先 `-m .*` 全量拆。返回每个命中函数的 `name/addr/hits` 与前 10 处行号，`--context` 带上上下文 |
 | `find` | `binary` / `import, string, calls, limit, any` | **按结构定位候选**：谁调用了这些导入 / 引用了这些字符串 / 调用了这些函数（默认全部条件同时成立，`--any` 取或） |
 | `decrypt` | – / `binary, addr, len, hex, ciphers, min_printable, limit` | **破小块密文**：单字节 xor/add/sub、rol/ror、utf-16le、base64 全试一遍，只留"像字符串"的候选（要求至少一段 4 字母连写），按可打印度 + 字母数字占比 + 配置关键词打分排序。`--hex` 直接给密文，或给 `binary`+`--addr/--len` 从内存读 |
 | `emulate` | `binary, target` / `args, max_insns, ms, buffer, dump, seed, stub, breaks` | **P-code 模拟执行**：按 Win64 约定播种参数（`123`/`0x40`/`"str"`/`L"wide"`/`*symbol`），自动应答 memset/memcpy/strlen/strcpy 等 CRT 调用，未实现的导入返回 0，回传返回值、可写内存 diff、`--buffer` 内容、停止原因；`--seed ADDR=HEX` 可预置内存（喂密文/配置），`--stub FN[ARGn=V]=RET` 可跳过某个调用并直接给返回值（按第 1–4 个整数参数匹配），用于"函数读配置再计算"的场景；`--break ADDR`（可重复，十六进制或符号）在执行该指令**之前**停下并回传全部通用寄存器，用来读某个调用点算出来的指针/虚表 |
@@ -430,7 +439,7 @@ env 里的值全部是**写入那一刻、这台机器上**算出来的：`PYTHO
 | `similar` | `binary, target` / `against, limit, min_score` | **跨程序同构函数**：字符串/导入/常量/大小四路指纹打分；零特征的 thunk 一律压到 0.3 以下，避免 stub 互相当成 1.00 |
 | `report` | `binary` / `top` | Markdown 报告：digest 摘要 + 调用图枢纽 + 函数大小分布 + 按标签分组的结论，可直接贴进报告 |
 | `run` | `path` / `set, keep_going, dry_run` | 执行 `.gh` 脚本（`$VAR`、`>` 重定向、失败策略） |
-| `mcp` | – | 以 stdio MCP server 形式暴露 35 个工具 + `ghlab://` 资源 + 2 个 prompt 模板 |
+| `mcp` | – | 以 stdio MCP server 形式暴露 46 个工具（默认 38 个；`GHLAB_MCP_PROFILE=core` 只留 8 个，写工具要 `GHLAB_MCP_WRITE=1`）+ `ghlab://` 资源 + 2 个 prompt 模板 |
 | `campaign` | – / `binary, min_score, limit` | **家族聚类**：把项目里所有程序按"共享导入 0.6 + 共享字符串 0.4"的相似度做单链聚类，输出每簇成员与共有特征（3 个 notepad 变体 → 1 簇 max 1.00，约 5s） |
 | `family` | – / `binary, min_score, limit` | **家族报告**：对 `campaign` 分出的某一族，逐样本给出函数数/字符串数/导入数/调用枢纽/已有结论数与标签，外加全族共有导入与共有字符串（长串优先，单行截断） |
 
@@ -525,6 +534,16 @@ tests/          单元测试（stub session，真 HTTP）+ 两档 live 测试
 ```bash
 # 默认：只跑单元测试，不需要 Ghidra / daemon，几秒完事
 python -m unittest discover -s tests -q
+
+# 同一件事，但自带体检报告（CI 没有，这一步就是 CI）：
+ghlab selftest          # 只跑单元测试，报告每档用时/跳过数
+ghlab selftest --live   # 再加一档端到端（临时项目 + 空闲端口 + 真反编译，~30s）
+ghlab selftest --json   # 给脚本吃
+```
+
+`ghlab selftest` 在**这个 checkout** 里跑（`-s tests`，`PYTHONPATH` 指向本仓库 `src`），所以验的是你手上这份代码，
+不是 site-packages 里那份；`--live` 走的就是下面第一档的临时项目，跑完自己收摊。没有 checkout（只装了 wheel）时报
+`no test tree` 并 exit 2，而不是假装通过。
 
 # 第一档：端到端冒烟，自带样例（40 KB 的 hostname.exe，临时项目，用完即删）
 GHLAB_LIVE=1 python -m unittest discover -s tests

@@ -284,3 +284,103 @@ class StopByPortTest(unittest.TestCase):
         for cmd in ("serve", "start", "status", "doctor"):
             with self.subTest(cmd=cmd):
                 self.assertIsInstance(parser.parse_args([cmd]).project_dir, str)
+
+
+class SelfTestTest(unittest.TestCase):
+    """`selftest` is the CI stand-in: it must report, not run, in these tests."""
+
+    def _result(self, **over: object) -> dict:
+        base = {
+            "tier": "offline",
+            "ok": True,
+            "timed_out": False,
+            "tests": 738,
+            "failures": 0,
+            "errors": 0,
+            "skipped": 87,
+            "ms": 12900,
+            "tail": [],
+        }
+        base.update(over)
+        return base
+
+    def _run(self, argv: list[str], result=None) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(cli, "_selftest_run", return_value=result or self._result()),
+            redirect_stdout(out),
+            redirect_stderr(err),
+        ):
+            code = cli.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_offline_tier_only_by_default(self):
+        seen: list[str] = []
+
+        def fake(root, pattern, extra, timeout):
+            seen.append(pattern)
+            return self._result()
+
+        with (
+            mock.patch.object(cli, "_selftest_run", side_effect=fake),
+            redirect_stdout(io.StringIO()) as out,
+            redirect_stderr(io.StringIO()),
+        ):
+            code = cli.main(["selftest"])
+        self.assertEqual(code, 0)
+        self.assertEqual(seen, ["test_*.py"])
+        self.assertIn("738 tests, 0 failed", out.getvalue())
+        self.assertIn("all tiers passed", out.getvalue())
+
+    def test_live_flag_adds_the_daemon_tier(self):
+        seen: list[tuple[str, dict]] = []
+
+        def fake(root, pattern, extra, timeout):
+            seen.append((pattern, extra))
+            return self._result()
+
+        with (
+            mock.patch.object(cli, "_selftest_run", side_effect=fake),
+            redirect_stdout(io.StringIO()),
+            redirect_stderr(io.StringIO()),
+        ):
+            code = cli.main(["selftest", "--live"])
+        self.assertEqual(code, 0)
+        self.assertEqual([p for p, _ in seen], ["test_*.py", "test_live*.py"])
+        self.assertEqual(seen[1][1], {"GHLAB_LIVE": "1"})
+
+    def test_failure_shows_the_tail_and_exits_one(self):
+        bad = self._result(
+            ok=False,
+            failures=1,
+            tail=["FAIL: test_x (tests.test_x.X)", "AssertionError: 3 != 4", "FAILED (failures=1)"],
+        )
+        code, out, _ = self._run(["selftest"], bad)
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL", out)
+        self.assertIn("AssertionError: 3 != 4", out)
+        self.assertIn("bug report", out)
+
+    def test_json_carries_the_same_facts(self):
+        code, out, _ = self._run(["selftest", "--json"])
+        payload = json.loads(out)
+        self.assertEqual(code, 0)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["tiers"][0]["tier"], "offline")
+        self.assertEqual(payload["tiers"][0]["tests"], 738)
+
+    def test_outside_a_checkout_it_says_so_instead_of_pretending(self):
+        with (
+            mock.patch.object(cli, "_repo_root", return_value=None),
+            redirect_stderr(io.StringIO()) as err,
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(cli.main(["selftest"]), 2)
+        self.assertIn("no test tree", err.getvalue())
+
+    def test_all_skipped_is_a_hint_not_a_failure(self):
+        code, out, _ = self._run(
+            ["selftest"], self._result(tests=31, skipped=31, ms=400)
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("every test skipped", out)

@@ -10,9 +10,11 @@ killed/restarted by the client at will.
 from __future__ import annotations
 
 import contextlib
+import itertools
 import json
 import os
 import sys
+import threading
 from collections.abc import Callable
 from typing import Any, TextIO
 
@@ -27,6 +29,7 @@ SUPPORTED_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 
 _BIN = {"type": "string", "description": "program name in the project (unique substring is enough)"}
 _LIMIT = {"type": "integer", "minimum": 1, "description": "max results"}
+_TARGET = {"type": "string", "description": "function name or 0x address"}
 
 TOOLS: list[dict[str, Any]] = [
     {
@@ -60,6 +63,25 @@ TOOLS: list[dict[str, Any]] = [
                 "limit": _LIMIT,
             },
             "required": ["binary"],
+        },
+    },
+    {
+        "name": "ghlab_search",
+        "description": (
+            "Regex over the decompiled source of every function in a program, built once and "
+            "cached on disk. Answers 'which functions mention X' across a whole binary without "
+            "decompiling it yourself; a later ghlab_decompile of a hit comes from the cache."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "binary": _BIN,
+                "regex": {"type": "string", "description": "regex over decompiled C (case-insensitive)"},
+                "context": {"type": "integer", "minimum": 0, "description": "lines around each hit"},
+                "limit": _LIMIT,
+                "refresh": {"type": "boolean", "description": "rebuild the cached corpus"},
+            },
+            "required": ["binary", "regex"],
         },
     },
     {
@@ -242,6 +264,10 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "override widths: 0x18=float,0x20=void *",
                 },
+                "fields": {
+                    "type": "string",
+                    "description": "name+type fields: 0x18=refcount:int,0x20=next:Foo *",
+                },
                 "pointer": {
                     "type": "string",
                     "description": "offsets that are pointers: 0x20,0x28",
@@ -250,6 +276,23 @@ TOOLS: list[dict[str, Any]] = [
                 "limit": _LIMIT,
             },
             "required": ["binary", "target"],
+        },
+    },
+    {
+        "name": "ghlab_structs",
+        "description": (
+            "List the structs actually installed in the program (from `struct --create`, a PDB, "
+            "or by hand) with each field's offset, type and size. The read-back half of "
+            "ghlab_struct: check what is there instead of re-inferring and hoping."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "binary": _BIN,
+                "query": {"type": "string", "description": "regex on the struct name"},
+                "limit": _LIMIT,
+            },
+            "required": ["binary"],
         },
     },
     {
@@ -299,7 +342,9 @@ TOOLS: list[dict[str, Any]] = [
         "name": "ghlab_decompile",
         "description": (
             "Decompile one function, a name regex, or a batch; `grep` filters server-side and "
-            "returns only matching lines. Results are cached, so repeats are ~13x faster."
+            "returns only matching lines (`context` adds lines around each hit). A 3000-line "
+            "function can be cut with `line_from`/`line_to` instead of truncated at the head. "
+            "Results are cached, so repeats are ~13x faster."
         ),
         "inputSchema": {
             "type": "object",
@@ -312,6 +357,17 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "regex over decompiled text (no code returned)",
                 },
+                "context": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "lines of context around each grep hit (use with grep)",
+                },
+                "line_from": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "first line of a big function (1-based); pair with line_to",
+                },
+                "line_to": {"type": "integer", "minimum": 1},
                 "max_lines": {"type": "integer", "minimum": 0},
                 "limit": _LIMIT,
                 "include_callees": {"type": "boolean"},
@@ -784,7 +840,7 @@ TOOLS: list[dict[str, Any]] = [
         "name": "ghlab_disasm",
         "description": (
             "Instructions exactly as the listing renders them (addr/bytes/text), so you can "
-            "answer \"which register does that store use\" without trusting the decompiler's "
+            'answer "which register does that store use" without trusting the decompiler\'s '
             "variable folding. Start at a function entry (`target`) or a bare `addr`."
         ),
         "inputSchema": {
@@ -798,12 +854,105 @@ TOOLS: list[dict[str, Any]] = [
             "required": ["binary"],
         },
     },
+    {
+        "name": "ghlab_rename",
+        "description": (
+            "Rename a function in the project database. The change is saved to the Ghidra "
+            "project and appears in every later decompile; a wrong name is repaired by "
+            "renaming again, and `ghlab_journal` records both."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "binary": _BIN,
+                "target": _TARGET,
+                "new": {"type": "string", "description": "new function name"},
+            },
+            "required": ["binary", "target", "new"],
+        },
+    },
+    {
+        "name": "ghlab_set_var",
+        "description": (
+            "Rename a local variable or parameter inside one function (e.g. local_18 -> buf, "
+            "param_1 -> ctx). Unlike ghlab_rename this reaches decompiler locals that are not "
+            "listing symbols; the change is saved and every use follows."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "binary": _BIN,
+                "target": _TARGET,
+                "old": {"type": "string", "description": "current name, e.g. local_18"},
+                "new": {"type": "string", "description": "new C identifier"},
+            },
+            "required": ["binary", "target", "old", "new"],
+        },
+    },
+    {
+        "name": "ghlab_comment",
+        "description": (
+            "Write a decompiler or listing comment at a function or address. Comments are the "
+            "cheapest way to hand context to the next session; they survive in the project and "
+            "show up in later decompiles."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "binary": _BIN,
+                "target": _TARGET,
+                "text": {"type": "string", "description": "comment text"},
+                "type": {
+                    "type": "string",
+                    "description": "decompiler (default) or listing/eol/plate/pre",
+                },
+            },
+            "required": ["binary", "target", "text"],
+        },
+    },
+    {
+        "name": "ghlab_set_type",
+        "description": (
+            "Apply a prototype to a function ('int f(char *s, unsigned n)') or a data type to "
+            "a location ('char[64]', 'void *'). Fixed types make later decompiles readable and "
+            "are the usual fix for a wall of undefined variables."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "binary": _BIN,
+                "target": _TARGET,
+                "decl": {"type": "string", "description": "C declaration to apply"},
+            },
+            "required": ["binary", "target", "decl"],
+        },
+    },
+    {
+        "name": "ghlab_patch",
+        "description": (
+            "Overwrite bytes at an address (hex string or nop count), optionally verifying the "
+            "old bytes first. The original bytes are kept, so `ghlab revert` undoes it; this "
+            "changes the program, not just the annotations."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "binary": _BIN,
+                "addr": {"type": "string", "description": "address to patch"},
+                "bytes": {"type": "string", "description": "new bytes as hex, e.g. '90 90'"},
+                "nop": {"type": "integer", "description": "write this many 0x90 instead"},
+                "expect": {"type": "string", "description": "refuse unless the old bytes match"},
+            },
+            "required": ["binary", "addr"],
+        },
+    },
 ]
 
 # tool name -> daemon command
 _COMMANDS = {
     "ghlab_digest": "digest",
     "ghlab_find": "find",
+    "ghlab_search": "search",
     "ghlab_names": "names",
     "ghlab_imports": "imports",
     "ghlab_exports": "exports",
@@ -813,6 +962,7 @@ _COMMANDS = {
     "ghlab_scan": "scan",
     "ghlab_offsets": "offsets",
     "ghlab_struct": "struct",
+    "ghlab_structs": "structs",
     "ghlab_decompile": "decompile",
     "ghlab_diff": "diff",
     "ghlab_slice": "slice",
@@ -841,7 +991,130 @@ _COMMANDS = {
     "ghlab_graph": "graph",
     "ghlab_bytes": "bytes",
     "ghlab_disasm": "disasm",
+    "ghlab_rename": "rename",
+    "ghlab_set_var": "set_var",
+    "ghlab_comment": "comment",
+    "ghlab_set_type": "set_type",
+    "ghlab_patch": "patch",
 }
+
+# Tools that change the program database or the file on disk.  Off by default: an agent
+# that only reads should not be one mistyped argument away from a patch, and a client that
+# wants them says so once, in its own configuration.
+_WRITE_TOOLS = (
+    "ghlab_rename",
+    "ghlab_set_var",
+    "ghlab_comment",
+    "ghlab_set_type",
+    "ghlab_patch",
+    "ghlab_types",
+    "ghlab_pdb",
+    "ghlab_fid",
+)
+
+# Read-only in the sense that matters to a client: they cannot destroy an annotation.
+# `ghlab_note` appends, `ghlab_cancel` stops work, `ghlab_job` starts work.
+_STATE_TOOLS = ("ghlab_note", "ghlab_cancel", "ghlab_job")
+
+# The eight tools that answer most questions about a binary, for clients whose context
+# cannot hold 40 tool descriptions (each is ~250 tokens of schema).
+_CORE_TOOLS = (
+    "ghlab_digest",
+    "ghlab_find",
+    "ghlab_decompile",
+    "ghlab_xrefs",
+    "ghlab_strings",
+    "ghlab_functions",
+    "ghlab_note",
+    "ghlab_verify",
+)
+
+
+def _annotations(name: str) -> dict[str, Any]:
+    """MCP behaviour hints, so a client can auto-approve reads and confirm writes."""
+    if name in _WRITE_TOOLS:
+        return {
+            "title": name.removeprefix("ghlab_").replace("_", " "),
+            "readOnlyHint": False,
+            "destructiveHint": True,
+            "idempotentHint": name in {
+                "ghlab_rename",
+                "ghlab_set_var",
+                "ghlab_comment",
+                "ghlab_set_type",
+            },
+            "openWorldHint": False,
+        }
+    if name in _STATE_TOOLS:
+        return {
+            "title": name.removeprefix("ghlab_").replace("_", " "),
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": False,
+        }
+    return {
+        "title": name.removeprefix("ghlab_").replace("_", " "),
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    }
+
+
+def write_enabled() -> bool:
+    """GHLAB_MCP_WRITE=1 opts a client into rename/comment/set_type/patch and friends."""
+    return os.environ.get("GHLAB_MCP_WRITE", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _profile() -> str:
+    """GHLAB_MCP_PROFILE=core trims tools/list to the eight that carry the workflow."""
+    value = os.environ.get("GHLAB_MCP_PROFILE", "").strip().lower()
+    if value in {"", "full", "all"}:
+        return "full"
+    if value == "core":
+        return "core"
+    if not getattr(_profile, "_warned", False):
+        _profile._warned = True  # ty: ignore[unresolved-attribute]
+        sys.stderr.write(
+            f"ghlab.mcp: unknown GHLAB_MCP_PROFILE {value!r}; using 'full' "
+            f"(known: core, full){chr(10)}"
+        )
+        sys.stderr.flush()
+    return "full"
+
+
+def active_tools() -> list[dict[str, Any]]:
+    """The tools this client may see: profile, then the write switch, then annotations."""
+    profile = _profile()
+    writes = write_enabled()
+    out: list[dict[str, Any]] = []
+    for tool in TOOLS:
+        name = str(tool["name"])
+        if profile == "core" and name not in _CORE_TOOLS:
+            continue
+        if name in _WRITE_TOOLS and not writes:
+            continue
+        entry = dict(tool)
+        entry["annotations"] = _annotations(name)
+        out.append(entry)
+    return out
+
+
+def _disabled_reason(name: str) -> str:
+    """Say why a tool the daemon has is not on offer, instead of 'unknown tool'."""
+    if name in _WRITE_TOOLS and not write_enabled():
+        return (
+            f"{name} changes the program database and is off by default; "
+            f"set GHLAB_MCP_WRITE=1 in the client's environment and restart it"
+        )
+    if _profile() == "core" and name in _COMMANDS:
+        return (
+            f"{name} is not in the 'core' tool set (GHLAB_MCP_PROFILE=core); "
+            f"use GHLAB_MCP_PROFILE=full, or run the same query with `ghlab {_COMMANDS[name]}`"
+        )
+    return f"unknown tool {name!r}"
+
 
 _LIST_KEYS = {
     "import",
@@ -922,11 +1195,20 @@ def _error(message: str) -> dict[str, Any]:
     return {"content": [{"type": "text", "text": message}], "isError": True}
 
 
-def call_tool(name: str, args: dict[str, Any], call: Callable[..., Any]) -> dict[str, Any]:
+def call_tool(
+    name: str, args: dict[str, Any], call: Callable[..., Any], rid: str = ""
+) -> dict[str, Any]:
     if name not in _COMMANDS:
         return _error(f"unknown tool {name!r}")
+    if name in _WRITE_TOOLS and not write_enabled():
+        return _error(_disabled_reason(name))
+    if _profile() == "core" and name not in _CORE_TOOLS:
+        return _error(_disabled_reason(name))
+    params = _as_params(name, args)
+    if rid:  # transport metadata: the daemon strips it before validating parameters
+        params["rid"] = rid
     try:
-        return _text(call(_COMMANDS[name], **_as_params(name, args)))
+        return _text(call(_COMMANDS[name], **params))
     except RemoteError as ex:
         return _error(f"{name} failed: {ex}")
     except Exception as ex:  # noqa: BLE001
@@ -1093,12 +1375,67 @@ def get_prompt(name: str, args: dict[str, Any], call: Callable[..., Any]) -> dic
     raise ValueError(f"unknown prompt {name!r}")
 
 
-def handle(msg: dict[str, Any], call: Callable[..., Any]) -> dict[str, Any] | None:
+class _InFlight:
+    """What each running tools/call became at the daemon, so a cancel can reach it.
+
+    The daemon serialises work behind one lock, so a `rid` it recognises is unambiguous:
+    cancelling it flips the monitor the running call is checking between Ghidra steps.
+    """
+
+    def __init__(self, cancel: Callable[[str], None] | None = None) -> None:
+        self.cancel_fn = cancel
+        self._lock = threading.Lock()
+        self._rids: dict[Any, str] = {}
+        self._cancelled: set[Any] = set()
+        self._serial = itertools.count(1)
+
+    def start(self, mid: Any) -> str:
+        rid = f"mcp{os.getpid()}-{next(self._serial)}"
+        with self._lock:
+            self._rids[mid] = rid
+        return rid
+
+    def cancel(self, mid: Any) -> bool:
+        """Ask the daemon to stop, and remember that this call owes the client -32800."""
+        with self._lock:
+            rid = self._rids.get(mid)
+            if rid is None:
+                return False
+            self._cancelled.add(mid)
+        if self.cancel_fn is not None:
+            with contextlib.suppress(Exception):
+                self.cancel_fn(rid)
+        return True
+
+    def finish(self, mid: Any) -> bool:
+        """Deregister a finished call; True if it was cancelled while it ran."""
+        with self._lock:
+            self._rids.pop(mid, None)
+            was = mid in self._cancelled
+            self._cancelled.discard(mid)
+        return was
+
+    def busy(self) -> list[str]:
+        with self._lock:
+            return sorted(self._rids.values())
+
+
+def handle(
+    msg: dict[str, Any],
+    call: Callable[..., Any],
+    calls: _InFlight | None = None,
+) -> dict[str, Any] | None:
     """One JSON-RPC message in, one (or no) response out."""
     method = msg.get("method")
     mid = msg.get("id")
     params = msg.get("params") or {}
     if method is None:  # a response; we never send requests
+        return None
+    if method == "notifications/cancelled":
+        # A client gives up on a request (timeout, user interrupt). Stop the daemon too:
+        # otherwise a 60 s decompile keeps the lock while nobody is waiting for it.
+        if calls is not None:
+            calls.cancel(params.get("requestId"))
         return None
     if mid is None:  # notification
         return None
@@ -1135,10 +1472,17 @@ def handle(msg: dict[str, Any], call: Callable[..., Any]) -> dict[str, Any] | No
         # every ghlab:// uri is concrete (ghlab://programs, ghlab://notes/...), so none
         return ok({"resourceTemplates": []})
     if method == "tools/list":
-        return ok({"tools": TOOLS})
+        return ok({"tools": active_tools()})
     if method == "tools/call":
         name = params.get("name") or ""
-        return ok(call_tool(name, params.get("arguments") or {}, call))
+        rid = calls.start(mid) if calls is not None else ""
+        try:
+            result = call_tool(name, params.get("arguments") or {}, call, rid=rid)
+        finally:
+            cancelled = calls.finish(mid) if calls is not None else False
+        if cancelled:
+            return fail(-32800, f"{name} was cancelled by the client")
+        return ok(result)
     if method == "resources/list":
         return ok({"resources": _resource_uris(call)})
     if method == "prompts/list":
@@ -1178,10 +1522,30 @@ def _trace(msg: Any, reply: dict[str, Any] | None) -> None:
         log.write(line + chr(10))
 
 
+def _broadcast_cancel(router: Any) -> Callable[[str], None]:
+    """Cancel by rid on every configured daemon; the one holding it answers, others refuse.
+
+    The MCP layer forwards calls through the router, so it does not know which project
+    served a given call.  Sending to all of them is a handful of local HTTP requests and
+    removes the need to thread a routing answer back into the cancel path.
+    """
+
+    def send(rid: str) -> None:
+        for name in list(getattr(router, "targets", {}) or {}):
+            try:
+                router.client(name).raw({"cmd": "cancel", "rid": rid})
+            except Exception:  # noqa: BLE001 - a down project must not break the cancel
+                continue
+
+    return send
+
+
 def serve(
     stdin: TextIO | None = None,
     stdout: TextIO | None = None,
     call: Callable[..., Any] | None = None,
+    cancel: Callable[[str], None] | None = None,
+    max_workers: int = 8,
 ) -> int:
     """Newline-delimited JSON-RPC over stdio, until EOF."""
     stdin = stdin or sys.stdin
@@ -1207,12 +1571,48 @@ def serve(
         # daemon from the binary a tool already names, and starts it if it is down.
         router = routing.from_config(start=_start_target, autostart=_autostart_enabled())
         call_fn: Callable[..., Any] = router.call
+        if cancel is None:
+            cancel = _broadcast_cancel(router)
     else:
         call_fn = call
+    calls = _InFlight(cancel)
+
+    # A tools/call can sit in the daemon for a minute (a cold decompile of a big
+    # function).  Reading stdin on the same thread would make the whole session
+    # deaf for that time: no `notifications/cancelled`, no `ping`, no second query.
+    write_lock = threading.Lock()
+    slots = threading.BoundedSemaphore(max(1, max_workers))
+    workers: list[threading.Thread] = []
+    slow = {"tools/call", "prompts/get", "resources/read"}
+
+    def emit(reply: dict[str, Any]) -> None:
+        with write_lock:
+            stdout.write(json.dumps(reply, ensure_ascii=False) + "\n")
+            stdout.flush()
+
+    def work(msg: dict[str, Any]) -> None:
+        try:
+            reply = handle(msg, call_fn, calls)
+            _trace(msg, reply)
+            if reply is not None:
+                emit(reply)
+        except Exception as ex:  # noqa: BLE001 - one bad call must not end the session
+            _trace(msg, None)
+            emit(
+                {
+                    "jsonrpc": "2.0",
+                    "id": msg.get("id"),
+                    "error": {"code": -32603, "message": f"{type(ex).__name__}: {ex}"},
+                }
+            )
+        finally:
+            slots.release()
+
     for line in stdin:
         line = line.strip()
         if not line:
             continue
+        msg: Any = None
         try:
             msg = json.loads(line)
         except json.JSONDecodeError as ex:
@@ -1222,19 +1622,33 @@ def serve(
                 "error": {"code": -32700, "message": f"parse error: {ex}"},
             }
         else:
-            reply = (
-                handle(msg, call_fn)
-                if isinstance(msg, dict)
-                else {
+            if not isinstance(msg, dict):
+                reply = {
                     "jsonrpc": "2.0",
                     "id": None,
                     "error": {"code": -32600, "message": "invalid request: not an object"},
                 }
-            )
+            elif msg.get("method") in slow and msg.get("id") is not None:
+                reply = None  # answered by a worker below
+            else:
+                # Notifications and cheap requests stay on this thread: they are
+                # instantaneous, and keeping them here preserves reply order.
+                reply = handle(msg, call_fn, calls)
+        if isinstance(msg, dict) and msg.get("method") in slow and msg.get("id") is not None:
+            # Queue behind at most max_workers calls; the reader blocks on purpose, so a
+            # client that floods us gets backpressure instead of unbounded threads.
+            slots.acquire()
+            thread = threading.Thread(target=work, args=(msg,), name="ghlab-mcp-call", daemon=True)
+            thread.start()
+            workers.append(thread)
+            continue
         _trace(msg, reply)
         if reply is not None:
-            stdout.write(json.dumps(reply, ensure_ascii=False) + "\n")
-            stdout.flush()
+            emit(reply)
+    # stdin is closed: let running calls finish and answer before the process exits,
+    # so a client that closes the pipe after its last request still gets that reply.
+    for thread in workers:
+        thread.join()
     return 0
 
 

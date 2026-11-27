@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import itertools
 import json
 import os
 import socket
@@ -36,6 +37,23 @@ MAX_BODY = 8 * 1024 * 1024
 # of megabytes back to a slow client and a short write timeout would cut it off.
 READ_TIMEOUT = 30.0
 STARTED = time.time()
+# Correlates a reply with the request that produced it, so `cancel rid=<rid>` can reach a
+# call that is still running.  Client-supplied ids are honoured (the MCP server needs a
+# name it already knows before the reply arrives); otherwise the daemon mints one.
+_REQUEST_IDS = itertools.count(1)
+
+
+def _rid_is_a_parameter(cmd: str) -> bool:
+    """`cancel` takes a rid of its own; for every other command it is transport metadata."""
+    spec = protocol.SPECS.get(cmd)
+    return spec is not None and "rid" in (spec.required + spec.optional)
+
+
+def _request_id(request: Any) -> str:
+    given = request.get("rid") if isinstance(request, dict) else None
+    if isinstance(given, (str, int)) and str(given).strip():
+        return str(given).strip()[:64]
+    return f"r{next(_REQUEST_IDS)}"
 
 
 def _log(line: str) -> None:
@@ -159,26 +177,36 @@ class Handler(BaseHTTPRequestHandler):
             return
         cmd = "?"
         params: dict[str, Any] = {}
+        rid = ""
         status = 200
         note = ""
         try:
             request = json.loads(raw or b"{}")
-            cmd = str(request.get("cmd") or "?")
+            cmd = str(request.get("cmd") or "?") if isinstance(request, dict) else "?"
+            rid = _request_id(request)
+            if isinstance(request, dict) and not _rid_is_a_parameter(cmd):
+                # `rid` is transport metadata, not a command parameter: drop it before
+                # validate() so every command's declared params stay honest.  `cancel`
+                # is the exception -- there the rid *is* the argument.
+                request = {k: v for k, v in request.items() if k != "rid"}
             spec, params = protocol.validate(request)
-            result = session.dispatch(spec.name, params)
-            payload = protocol.Ok(result, int(1000 * (time.monotonic() - started)))
+            result = session.dispatch(spec.name, params, rid=rid)
+            payload = protocol.Ok(result, int(1000 * (time.monotonic() - started)), rid=rid)
             self._send(payload.to_bytes())
         except protocol.ProtocolError as ex:
             status, note = 400, f"ProtocolError: {ex}"
-            self._send(protocol.Err(note).to_bytes(), 400)
+            self._send(protocol.Err(note, rid=rid).to_bytes(), 400)
         except Exception as ex:  # noqa: BLE001 - every failure must reach the client
             status, note = 500, f"{type(ex).__name__}: {ex}"
-            err = protocol.Err(note, traceback.format_exc()[-2000:])
+            err = protocol.Err(note, traceback.format_exc()[-2000:], rid=rid)
             self._send(err.to_bytes(), 500)
         finally:
             ms = int(1000 * (time.monotonic() - started))
             marker = " SLOW" if ms >= SLOW_MS else ""
-            _log(f"cmd={cmd} ms={ms}{marker} status={status} {_describe(params)} {note}".rstrip())
+            _log(
+                f"cmd={cmd} ms={ms}{marker} status={status} "
+                f"{_describe(params)} {note}".rstrip()
+            )
 
     def do_GET(self) -> None:
         # A GET is a convenience for the parameterless query commands, so that

@@ -11,7 +11,13 @@ import unittest
 from unittest import mock
 
 from ghlab import session
-from ghlab.session import _align, _infer_struct, _install_struct, _parse_overrides
+from ghlab.session import (
+    _align,
+    _infer_struct,
+    _install_struct,
+    _parse_field_names,
+    _parse_overrides,
+)
 
 
 def row(offset, base="__param", size=4, op="load"):
@@ -36,6 +42,53 @@ class OverridesTest(unittest.TestCase):
             _parse_overrides("0x18")
         self.assertIn("'0x18'", str(ctx.exception))
         self.assertIn("OFFSET=TYPE", str(ctx.exception))
+
+
+class FieldNamesTest(unittest.TestCase):
+    def test_a_name_and_a_type(self):
+        names, types = _parse_field_names("0x18=refcount:int")
+        self.assertEqual(names, {0x18: "refcount"})
+        self.assertEqual(types, {0x18: "int"})
+
+    def test_a_pointer_type_survives(self):
+        _, types = _parse_field_names("0x20=next:Foo *")
+        self.assertEqual(types, {0x20: "Foo *"})
+
+    def test_a_lone_type_can_stand_in_for_types(self):
+        # `0x8=float` (no colon) is a width override with no name
+        names, types = _parse_field_names("0x8=float")
+        self.assertEqual(names, {0x8: "float"})
+        self.assertEqual(types, {})
+
+    def test_empty(self):
+        self.assertEqual(_parse_field_names(None), ({}, {}))
+        self.assertEqual(_parse_field_names(""), ({}, {}))
+
+    def test_an_empty_name_is_refused(self):
+        with self.assertRaises(ValueError) as ctx:
+            _parse_field_names("0x18=:int")
+        self.assertIn("0x18=:int", str(ctx.exception))
+
+    def test_junk_names_the_offender(self):
+        with self.assertRaises(ValueError) as ctx:
+            _parse_field_names("0x18")
+        self.assertIn("OFFSET=NAME:TYPE", str(ctx.exception))
+
+
+class InferNamedTest(unittest.TestCase):
+    def test_named_fields_are_used_and_the_rest_fall_back(self):
+        rows = [row("0x0"), row("0x4"), row("0x8")]
+        spec = _infer_struct(rows, "Foo", "__param", field_names={0x4: "count"})
+        names = [f["name"] for f in spec["fields"]]
+        self.assertEqual(names, ["field_0x0", "count", "field_0x8"])
+
+    def test_a_name_and_a_type_override_together(self):
+        rows = [row("0x4")]
+        spec = _infer_struct(
+            rows, "Foo", "__param", overrides={0x4: "double"}, field_names={0x4: "ratio"}
+        )
+        self.assertEqual(spec["fields"][0]["name"], "ratio")
+        self.assertEqual(spec["fields"][0]["type"], "double")
 
 
 class AlignTest(unittest.TestCase):
@@ -109,10 +162,14 @@ class InstallStructTest(unittest.TestCase):
                 self.name = name
                 self.size = size
                 self.added = []
+                self.length = size
 
-            def add(self, *args):
+            def insertAtOffset(self, *args):
                 self.added.append(args)
                 seen["struct"] = self
+
+            def setLength(self, length):
+                self.length = length
 
             def getPathName(self):
                 return f"/{self.name}"
@@ -150,8 +207,22 @@ class InstallStructTest(unittest.TestCase):
             "name": "Foo",
             "size": 16,
             "fields": [
-                {"offset": 0, "name": "field_0x0", "type": "longlong", "loads": 1, "stores": 0},
-                {"offset": 8, "name": "field_0x8", "type": "void *", "loads": 2, "stores": 1},
+                {
+                    "offset": 0,
+                    "name": "field_0x0",
+                    "type": "longlong",
+                    "size": 8,
+                    "loads": 1,
+                    "stores": 0,
+                },
+                {
+                    "offset": 8,
+                    "name": "field_0x8",
+                    "type": "void *",
+                    "size": 8,
+                    "loads": 2,
+                    "stores": 1,
+                },
             ],
         }
         with mock.patch.dict(sys.modules, self._modules(seen)):
@@ -159,11 +230,38 @@ class InstallStructTest(unittest.TestCase):
         self.assertEqual(path, "/Foo")
         self.assertEqual(seen["handler"], "replace")
         struct = seen["struct"]
-        self.assertEqual([call[1] for call in struct.added], [0, 8])
-        self.assertEqual(struct.added[0][0].__class__.__name__, "LongLongDataType")
-        self.assertEqual(struct.added[1][0].__class__.__name__, "PointerDataType")
-        self.assertEqual(struct.added[0][2], "field_0x0")
-        self.assertIn("1 load(s)", struct.added[0][3])
+        # insertAtOffset(offset, DataType, length, name, comment) -- offset is args[0]
+        self.assertEqual([call[0] for call in struct.added], [0, 8])
+        self.assertEqual(struct.added[0][1].__class__.__name__, "LongLongDataType")
+        self.assertEqual(struct.added[1][1].__class__.__name__, "PointerDataType")
+        self.assertEqual(struct.added[0][3], "field_0x0")
+        self.assertIn("1 load(s)", struct.added[0][4])
+        self.assertEqual(seen["size"], 16)
+
+    def test_a_runaway_size_is_refused_with_a_readable_message(self):
+        # a poisoned base gives a size in the billions; Ghidra's int-length
+        # constructor then raises a bare `OverflowError: Cannot convert value to
+        # Java int`. Refuse earlier, and name the fix.
+        class Manager:
+            def addDataType(self, struct, handler):
+                raise AssertionError("must not reach addDataType")
+
+        class Program:
+            def getDataTypeManager(self):
+                return Manager()
+
+        spec = {
+            "name": "Bad_t",
+            "size": 0x1400000F8,
+            "fields": [{"offset": 0, "name": "x", "type": "int", "loads": 1, "stores": 0}],
+        }
+        with (
+            mock.patch.dict(sys.modules, self._modules({})),
+            self.assertRaises(ValueError) as ctx,
+        ):
+            _install_struct(Program(), spec)
+        self.assertIn("0x1400000f8", str(ctx.exception).lower())
+        self.assertIn("--base", str(ctx.exception))
 
 
 class StructCreateOrderTest(unittest.TestCase):
@@ -245,6 +343,177 @@ class StructCreateOrderTest(unittest.TestCase):
         self.assertEqual(events, ["begin", "install", "end", "save"])
         self.assertEqual(out["created"], "/Foo_t")
         self.assertEqual(out["saved_via"], "domain.save(monitor)")
+
+
+class StructFieldsWireTest(unittest.TestCase):
+    """`struct --fields` must reach `_infer_struct` as names *and* type overrides."""
+
+    def test_fields_are_split_into_names_and_overrides(self):
+        seen = {}
+
+        def fake_infer(rows, name, base, overrides=None, field_names=None):
+            seen["overrides"] = overrides
+            seen["field_names"] = field_names
+            return {
+                "name": name,
+                "base": base,
+                "size": 0,
+                "fields": [],
+                "decl": "",
+                "confidence": "none",
+            }
+
+        class Decomp:
+            def decompileFunction(self, fn, timeout, monitor):
+                class Res:
+                    def decompileCompleted(self):
+                        return True
+
+                    def getHighFunction(self):
+                        return object()
+
+                return Res()
+
+        class Fn:
+            def getName(self):
+                return "FUN_1"
+
+            def getPrototypeString(self, _a, _b):
+                return "void FUN_1(void)"
+
+        with (
+            mock.patch.object(
+                session, "_entry", return_value={"program": object(), "decomp": Decomp()}
+            ),
+            mock.patch.object(session, "_function", return_value=Fn()),
+            mock.patch.object(session, "_param_accesses", return_value=[row(0x8, base="p")]),
+            mock.patch.object(session, "_infer_struct", side_effect=fake_infer),
+        ):
+            session.cmd_struct(
+                {
+                    "binary": "a.exe",
+                    "target": "FUN_1",
+                    "base": "p",
+                    "fields": "0x8=count:int,0x10=next:Foo *",
+                    "types": "0x8=ushort",
+                }
+            )
+        self.assertEqual(seen["field_names"], {0x8: "count", 0x10: "next"})
+        # fields' type wins over the older `types` spelling for the same offset
+        self.assertEqual(seen["overrides"][0x8], "int")
+        self.assertEqual(seen["overrides"][0x10], "Foo *")
+
+
+class StructsReadBackTest(unittest.TestCase):
+    """`structs` lists the structs actually installed, in offset order with their types."""
+
+    @staticmethod
+    def _modules():
+        base = type("Structure", (), {})
+
+        class Comp:
+            def __init__(self, offset, name, dtype, size):
+                self._o, self._n, self._dt, self._s = offset, name, dtype, size
+
+            def getOffset(self):
+                return self._o
+
+            def getFieldName(self):
+                return self._n
+
+            def getDataType(self):
+                return type("DT", (), {"getName": lambda _s, _t=self._dt: _t})()
+
+            def getLength(self):
+                return self._s
+
+        data = types.ModuleType("ghidra.program.model.data")
+        data.Structure = base
+        chain = {}
+        for name in ("ghidra", "ghidra.program", "ghidra.program.model"):
+            chain[name] = types.ModuleType(name)
+            chain[name].__path__ = []
+        chain["ghidra.program.model.data"] = data
+        chain["ghidra.program"].model = chain["ghidra.program.model"]
+        chain["ghidra.program.model"].data = data
+        chain["ghidra"].program = chain["ghidra.program"]
+        return base, Comp, chain
+
+    def test_lists_with_offsets_types_and_sizes(self):
+        base, Comp, chain = self._modules()
+
+        class Foo(base):
+            def getName(self):
+                return "Foo"
+
+            def getPathName(self):
+                return "/Foo"
+
+            def getLength(self):
+                return 16
+
+            def getComponents(self):
+                return [Comp(0, "count", "int", 4), Comp(8, "next", "Foo *", 8)]
+
+        class NotAStruct:
+            def getName(self):
+                return "int"
+
+        class DTM:
+            def getAllDataTypes(self):
+                return iter([Foo(), NotAStruct()])
+
+        class Program:
+            def getDataTypeManager(self):
+                return DTM()
+
+        with (
+            mock.patch.dict(sys.modules, chain),
+            mock.patch.object(session, "_entry", return_value={"program": Program()}),
+        ):
+            out = session.cmd_structs({"binary": "a.exe"})
+        self.assertEqual(out["matched"], 1)
+        s0 = out["structs"][0]
+        self.assertEqual(s0["name"], "Foo")
+        self.assertEqual(s0["size"], 16)
+        self.assertEqual(
+            [(f["offset"], f["name"], f["type"]) for f in s0["fields"]],
+            [(0, "count", "int"), (8, "next", "Foo *")],
+        )
+
+    def test_query_filters_by_name(self):
+        base, _Comp, chain = self._modules()
+
+        def mkstruct(name):
+            class S(base):
+                def getName(self):
+                    return name
+
+                def getPathName(self):
+                    return "/" + name
+
+                def getLength(self):
+                    return 0
+
+                def getComponents(self):
+                    return []
+
+            return S()
+
+        class DTM:
+            def getAllDataTypes(self):
+                return iter([mkstruct("Alpha"), mkstruct("Beta")])
+
+        class Program:
+            def getDataTypeManager(self):
+                return DTM()
+
+        with (
+            mock.patch.dict(sys.modules, chain),
+            mock.patch.object(session, "_entry", return_value={"program": Program()}),
+        ):
+            out = session.cmd_structs({"binary": "a.exe", "query": "alp"})
+        self.assertEqual([s["name"] for s in out["structs"]], ["Alpha"])
 
 
 if __name__ == "__main__":
